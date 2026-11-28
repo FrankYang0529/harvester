@@ -6,7 +6,7 @@ metadata:
 {{- if .Values.replicas }}
   # The annotation does not support 0 replicas, which is used in integration tests.
   annotations:
-    management.cattle.io/scale-available: "{{ .Values.replicas }}"
+    harvesterhci.io/scale-available: "{{ .Values.replicas }}"
 {{- end }}
   labels:
 {{ include "harvester.labels" . | indent 4 }}
@@ -140,7 +140,7 @@ kind: Deployment
 metadata:
   name: harvester-webhook
   annotations:
-    management.cattle.io/scale-available: "{{ .Values.webhook.replicas }}"
+    harvesterhci.io/scale-available: "{{ .Values.webhook.replicas }}"
   labels:
 {{ include "harvester.labels" . | indent 4 }}
     app.kubernetes.io/name: harvester-webhook
