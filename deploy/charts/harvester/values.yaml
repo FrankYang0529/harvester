@@ -610,8 +610,6 @@ longhorn:
     # defined in longhorn-network-policy.yaml already
     restrictInternalTraffic: false
 
-rancherEmbedded: false
-
 ## The Ingress that serves the UI and the API at https://<VIP>/ through traefik.
 ## An upgrade from a release that embeds Rancher sets it to false while Rancher's own
 ## cattle-system/rancher-expose Ingress still serves "/", and sets it to true in the step that

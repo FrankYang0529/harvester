@@ -87,24 +87,11 @@ func main() {
 			Usage:       "Enable HCI mode. Additional controllers are registered in HCI mode",
 			Destination: &options.HCIMode,
 		},
-		cli.BoolFlag{
-			Name:        "rancher-embedded",
-			EnvVar:      "RANCHER_EMBEDDED",
-			Usage:       "Specify whether the Harvester is running with embedded Rancher mode, default to false",
-			Destination: &options.RancherEmbedded,
-		},
 		cli.BoolTFlag{
 			Name:        "sql-cache",
 			EnvVar:      "HARVESTER_SQL_CACHE",
 			Usage:       "Serve the resource lists of the API from a SQL cache, default to true",
 			Destination: &options.SQLCache,
-		},
-		cli.StringFlag{
-			Name:        "rancher-server-url",
-			EnvVar:      "RANCHER_SERVER_URL",
-			Usage:       "Specify the URL to connect to the Rancher server",
-			Destination: &options.RancherURL,
-			Hidden:      true,
 		},
 	}
 

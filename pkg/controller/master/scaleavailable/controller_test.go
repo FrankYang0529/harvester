@@ -160,19 +160,26 @@ func TestDesiredReplicas(t *testing.T) {
 }
 
 func TestOnChange(t *testing.T) {
-	deployment := func(name string, annotations map[string]string, replicas *int32) *appsv1.Deployment {
+	deploymentIn := func(namespace, name string, annotations map[string]string, replicas *int32) *appsv1.Deployment {
 		return &appsv1.Deployment{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "harvester-system", Annotations: annotations},
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Annotations: annotations},
 			Spec: appsv1.DeploymentSpec{
 				Replicas: replicas,
 				Template: corev1.PodTemplateSpec{Spec: harvesterPodSpec()},
 			},
 		}
 	}
+	deployment := func(name string, annotations map[string]string, replicas *int32) *appsv1.Deployment {
+		return deploymentIn("harvester-system", name, annotations, replicas)
+	}
+
+	rancherService := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "rancher", Namespace: "cattle-system"}}
+	clusterAgent := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "cattle-cluster-agent", Namespace: "cattle-system"}}
 
 	tests := []struct {
 		name         string
 		deployment   *appsv1.Deployment
+		others       []runtime.Object
 		wantReplicas *int32
 	}{
 		{
@@ -191,8 +198,38 @@ func TestOnChange(t *testing.T) {
 			wantReplicas: ptr.To[int32](5),
 		},
 		{
-			name:         "ignores Rancher's annotation",
-			deployment:   deployment("rancher", map[string]string{"management.cattle.io/scale-available": "3"}, ptr.To[int32](1)),
+			name:         "scales by Rancher's annotation when no Rancher runs",
+			deployment:   deployment("harvester-network-webhook", map[string]string{rancherAnnotation: "3"}, ptr.To[int32](1)),
+			wantReplicas: ptr.To[int32](2),
+		},
+		{
+			name:         "leaves Rancher's annotation to the embedded Rancher",
+			deployment:   deployment("harvester-network-webhook", map[string]string{rancherAnnotation: "3"}, ptr.To[int32](1)),
+			others:       []runtime.Object{rancherService},
+			wantReplicas: ptr.To[int32](1),
+		},
+		{
+			name:         "leaves Rancher's annotation to the agent of an external Rancher",
+			deployment:   deployment("harvester-network-webhook", map[string]string{rancherAnnotation: "3"}, ptr.To[int32](1)),
+			others:       []runtime.Object{clusterAgent},
+			wantReplicas: ptr.To[int32](1),
+		},
+		{
+			name: "prefers Harvester's annotation while Rancher runs",
+			deployment: deployment("harvester", map[string]string{annotation: "3", rancherAnnotation: "1"},
+				ptr.To[int32](1)),
+			others:       []runtime.Object{rancherService},
+			wantReplicas: ptr.To[int32](2),
+		},
+		{
+			name: "leaves Rancher's own Deployment alone after Rancher stops",
+			deployment: deploymentIn("cattle-system", "rancher", map[string]string{rancherAnnotation: "3"},
+				ptr.To[int32](0)),
+			wantReplicas: ptr.To[int32](0),
+		},
+		{
+			name:         "ignores Rancher's annotation that is not a number",
+			deployment:   deployment("broken-rancher", map[string]string{rancherAnnotation: "three"}, ptr.To[int32](1)),
 			wantReplicas: ptr.To[int32](1),
 		},
 		{
@@ -204,14 +241,17 @@ func TestOnChange(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			objects := []runtime.Object{tt.deployment}
+			objects := append([]runtime.Object{tt.deployment}, tt.others...)
 			for _, n := range append(nodes(2), node("witness", nil, witnessTaint)) {
 				objects = append(objects, n)
 			}
 			clientset := fake.NewSimpleClientset(objects...)
 			h := &handler{
-				nodeCache:   fakeclients.NodeCache(clientset.CoreV1().Nodes),
-				deployments: fakeclients.DeploymentClient(clientset.AppsV1().Deployments),
+				namespace:       "harvester-system",
+				nodeCache:       fakeclients.NodeCache(clientset.CoreV1().Nodes),
+				serviceCache:    fakeclients.ServiceCache(clientset.CoreV1().Services),
+				deploymentCache: fakeclients.DeploymentCache(clientset.AppsV1().Deployments),
+				deployments:     fakeclients.DeploymentClient(clientset.AppsV1().Deployments),
 			}
 
 			_, err := h.OnChange("", tt.deployment)

@@ -174,7 +174,6 @@ resources:
         labelFilter:
           - "COS_*"
           - "HARV_*"
-      rancherEmbedded: true
       webhook:
         image:
           imagePullPolicy: "IfNotPresent"

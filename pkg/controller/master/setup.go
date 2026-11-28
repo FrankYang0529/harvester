@@ -14,7 +14,6 @@ import (
 	"github.com/harvester/harvester/pkg/controller/master/ingresscert"
 	"github.com/harvester/harvester/pkg/controller/master/keypair"
 	"github.com/harvester/harvester/pkg/controller/master/kubevirt"
-	"github.com/harvester/harvester/pkg/controller/master/mcmsettings"
 	"github.com/harvester/harvester/pkg/controller/master/migration"
 	"github.com/harvester/harvester/pkg/controller/master/node"
 	"github.com/harvester/harvester/pkg/controller/master/nodedrain"
@@ -50,7 +49,6 @@ var registerFuncs = []registerFunc{
 	ingresscert.Register,
 	keypair.Register,
 	kubevirt.Register,
-	mcmsettings.Register,
 	migration.Register,
 	node.CPUManagerRegister,
 	node.CPUModelConfigRegister,

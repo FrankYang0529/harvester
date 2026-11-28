@@ -27,7 +27,6 @@
 /pkg/api/kubeconfig @Vicente-Cheng @Yu-Jack @harvester/dev
 /pkg/api/namespace @Yu-Jack @harvester/dev
 /pkg/api/node @Yu-Jack @ibrokethecloud @harvester/dev
-/pkg/api/proxy @harvester/dev
 /pkg/api/supportbundle @Yu-Jack @harvester/dev
 /pkg/api/uiinfo @harvester/dev
 /pkg/api/upgradelog @Yu-Jack @starbops @harvester/dev
@@ -46,7 +45,6 @@
 /pkg/controller/master/keypair/ @harvester/dev
 /pkg/controller/master/kubevirt/ @harvester/dev
 /pkg/controller/master/machine/ @harvester/dev
-/pkg/controller/master/mcmsettings/ @harvester/dev
 /pkg/controller/master/migration/ @w13915984028 @Yu-Jack @harvester/dev
 /pkg/controller/master/node/ @Vicente-Cheng @rrajendran17 @harvester/dev
 /pkg/controller/master/nodedrain/ @ibrokethecloud @votdev @harvester/dev

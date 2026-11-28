@@ -66,14 +66,6 @@ spec:
             - name: HCI_MODE
               value: "true"
 {{- end }}
-{{- if .Values.rancherEmbedded }}
-            - name: RANCHER_EMBEDDED
-              value: "true"
-{{- end }}
-{{- if .Values.rancherURL }}
-            - name: RANCHER_SERVER_URL
-              value: {{  .Values.rancherURL }}
-{{- end }}
 {{- if .Values.enableGoCoverDir }}
             - name: GOCOVERDIR
               value: /go-cover-dir

@@ -1075,30 +1075,14 @@ github.com/rancher/norman/types/slice
 github.com/rancher/norman/types/values
 # github.com/rancher/rancher v0.0.0-20240618122559-b9ec494d4f6f => github.com/rancher/rancher v0.0.0-20250828140533-07a90f09a491
 ## explicit; go 1.24.0
-github.com/rancher/rancher/pkg/auth/settings
-github.com/rancher/rancher/pkg/buildconfig
-github.com/rancher/rancher/pkg/fleet
-github.com/rancher/rancher/pkg/generated/controllers/catalog.cattle.io
-github.com/rancher/rancher/pkg/generated/controllers/catalog.cattle.io/v1
 github.com/rancher/rancher/pkg/generated/controllers/fleet.cattle.io
 github.com/rancher/rancher/pkg/generated/controllers/fleet.cattle.io/v1alpha1
 github.com/rancher/rancher/pkg/generated/controllers/management.cattle.io
 github.com/rancher/rancher/pkg/generated/controllers/management.cattle.io/v3
-github.com/rancher/rancher/pkg/generated/controllers/provisioning.cattle.io
-github.com/rancher/rancher/pkg/generated/controllers/provisioning.cattle.io/v1
-github.com/rancher/rancher/pkg/generated/controllers/rke.cattle.io
-github.com/rancher/rancher/pkg/generated/controllers/rke.cattle.io/v1
-github.com/rancher/rancher/pkg/settings
 # github.com/rancher/rancher/pkg/apis v0.0.0 => github.com/rancher/rancher/pkg/apis v0.0.0-20250828140533-07a90f09a491
 ## explicit; go 1.24.0
-github.com/rancher/rancher/pkg/apis/catalog.cattle.io
-github.com/rancher/rancher/pkg/apis/catalog.cattle.io/v1
 github.com/rancher/rancher/pkg/apis/management.cattle.io
 github.com/rancher/rancher/pkg/apis/management.cattle.io/v3
-github.com/rancher/rancher/pkg/apis/provisioning.cattle.io
-github.com/rancher/rancher/pkg/apis/provisioning.cattle.io/v1
-github.com/rancher/rancher/pkg/apis/rke.cattle.io
-github.com/rancher/rancher/pkg/apis/rke.cattle.io/v1
 # github.com/rancher/remotedialer v0.6.0-rc.1
 ## explicit; go 1.24.0
 github.com/rancher/remotedialer
@@ -2868,10 +2852,6 @@ sigs.k8s.io/apiserver-network-proxy/konnectivity-client/proto/client
 # sigs.k8s.io/cli-utils v0.37.2
 ## explicit; go 1.22.0
 sigs.k8s.io/cli-utils/pkg/kstatus/status
-# sigs.k8s.io/cluster-api v1.9.5
-## explicit; go 1.22.0
-sigs.k8s.io/cluster-api/api/v1beta1
-sigs.k8s.io/cluster-api/errors
 # sigs.k8s.io/controller-runtime v0.22.5
 ## explicit; go 1.24.0
 sigs.k8s.io/controller-runtime
