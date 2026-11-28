@@ -17,6 +17,7 @@ import (
 
 	"github.com/harvester/harvester/pkg/cmd"
 	"github.com/harvester/harvester/pkg/config"
+	"github.com/harvester/harvester/pkg/managedchart"
 	"github.com/harvester/harvester/pkg/server"
 	"github.com/harvester/harvester/pkg/util/acceleratedio"
 	kopiautil "github.com/harvester/harvester/pkg/util/kopia"
@@ -36,6 +37,13 @@ func main() {
 	}
 	if len(os.Args) > 1 && os.Args[1] == kopiautil.PrepareSubcommand {
 		if err := kopiautil.Prepare(context.Background()); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == managedchart.Subcommand {
+		if err := managedchart.Run(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
