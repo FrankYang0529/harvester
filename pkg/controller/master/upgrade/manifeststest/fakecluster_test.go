@@ -22,7 +22,9 @@ import (
 //   - SUC records a Plan's hash and labels each node that the Plan selects;
 //   - fleet reports a ManagedChart as deployed and renders the Ingress of the harvester chart;
 //   - Harvester's setting controller points the TLSStore at its certificate;
-//   - a Deployment scaled to 0 loses its pods.
+//   - a Deployment scaled to 0 loses its pods, unless Rancher's scale-available controller, which
+//     runs while app=rancher pods do, scales it back to its management.cattle.io/scale-available
+//     count.
 const stateEnv = "FAKE_CLUSTER_STATE"
 
 var resourceAliases = map[string]string{
@@ -589,6 +591,14 @@ func (c *fakeCluster) kubectlScale(k *kubectlArgs, resource string, names []stri
 	}
 	after := deepCopy(before).(object)
 	mapAt(after, "spec")["replicas"] = float64(replicas)
+	if count, ok := mapAt(mapAt(after, "metadata"), "annotations")["management.cattle.io/scale-available"].(string); ok && c.rancherRuns() {
+		// Rancher's controller (rancher@v2.15.3 pkg/controllers/dashboard/scaleavailable) puts the
+		// replicas back before the pods go.
+		n, _ := strconv.Atoi(count)
+		mapAt(after, "spec")["replicas"] = float64(n)
+		c.put(resource, after)
+		return fmt.Sprintf("deployment.apps/%s scaled\n", names[0]), nil
+	}
 	c.put(resource, after)
 	if replicas == 0 {
 		for _, pod := range c.list("pods", k.namespace) {
@@ -598,6 +608,16 @@ func (c *fakeCluster) kubectlScale(k *kubectlArgs, resource string, names []stri
 		}
 	}
 	return fmt.Sprintf("deployment.apps/%s scaled\n", names[0]), nil
+}
+
+// rancherRuns tells whether a Rancher pod runs, and with it Rancher's controllers.
+func (c *fakeCluster) rancherRuns() bool {
+	for _, pod := range c.list("pods", "cattle-system") {
+		if mapAt(mapAt(pod, "metadata"), "labels")["app"] == "rancher" {
+			return true
+		}
+	}
+	return false
 }
 
 // dryRunUpdate answers a server-side dry run of a namespace update, which fails while a webhook

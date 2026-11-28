@@ -629,6 +629,12 @@ migrate_rancher_stop_rancher() {
   # Stop Rancher, then delete its APIService at once: an APIService without a backend blocks every
   # namespace deletion, and Rancher creates it again while it runs.
   rancher=$(kube_get deployments cattle-system rancher) || exit 1
+  # Rancher is installed with this annotation, and Rancher's own scale-available controller, which
+  # runs in the pods being stopped, scales the Deployment back up to it. Without the annotation it
+  # leaves the Deployment alone.
+  if jq -e '.metadata.annotations // {} | has("management.cattle.io/scale-available")' <<<"$rancher" >/dev/null; then
+    kubectl annotate deployments rancher -n cattle-system management.cattle.io/scale-available-
+  fi
   if [ "$(jq -r '.spec.replicas' <<<"$rancher")" != 0 ]; then
     kubectl scale deployments rancher -n cattle-system --replicas=0
   fi

@@ -240,7 +240,10 @@ func rancherCluster(t *testing.T) *fixture {
 	for _, r := range []string{"machines.cluster.x-k8s.io", "clusters.cluster.x-k8s.io", "rkecontrolplanes.rke.cattle.io"} {
 		f.install(r)
 	}
-	f.add("deployments", "apps/v1", "Deployment", "cattle-system", "rancher", object{"spec": object{"replicas": float64(3)}})
+	// The previous release installs Rancher with negative chart replicas, which sets this annotation.
+	f.add("deployments", "apps/v1", "Deployment", "cattle-system", "rancher", object{
+		"metadata": object{"annotations": labels("management.cattle.io/scale-available", "3")},
+		"spec":     object{"replicas": float64(3)}})
 	for _, p := range []string{"rancher-7d9f-a", "rancher-7d9f-b"} {
 		f.add("pods", "v1", "Pod", "cattle-system", p, object{
 			"metadata": object{"labels": labels("app", "rancher")}, "status": object{"phase": "Running"}})
@@ -961,7 +964,10 @@ func TestStopRancherStopsRancherAndTheNodeAgents(t *testing.T) {
 
 	f.mustRun(t, repoValues+"migrate_rancher_stop_rancher")
 
-	assert.Equal(t, float64(0), mapAt(f.object(t, "deployments", "cattle-system", "rancher"), "spec")["replicas"])
+	rancher := f.object(t, "deployments", "cattle-system", "rancher")
+	assert.Equal(t, float64(0), mapAt(rancher, "spec")["replicas"])
+	assert.NotContains(t, mapAt(mapAt(rancher, "metadata"), "annotations"), "management.cattle.io/scale-available",
+		"Rancher's scale-available controller would scale it back up")
 	assert.False(t, f.exists("pods", "cattle-system", "rancher-7d9f-a"))
 	for _, gone := range []struct{ resource, namespace, name string }{
 		{"apiservices", "", "v1.ext.cattle.io"},
@@ -992,6 +998,9 @@ func TestStopRancherStopsRancherAndTheNodeAgents(t *testing.T) {
 	scale := index(changes, func(c mutation) bool { return c.Verb == "scale" && c.Name == "rancher" })
 	require.GreaterOrEqual(t, scale, 0)
 	require.Less(t, scale+1, len(changes))
+	annotate := index(changes, func(c mutation) bool { return c.Verb == "annotate" && c.Name == "rancher" })
+	require.GreaterOrEqual(t, annotate, 0)
+	assert.Less(t, annotate, scale, "the annotation goes before the scale-down")
 	assert.Equal(t, "delete apiservices v1.ext.cattle.io", changes[scale+1].Verb+" "+changes[scale+1].Resource+" "+changes[scale+1].Name,
 		"the ext APIService goes right after Rancher stops")
 	uninstall := index(changes, func(c mutation) bool { return c.Tool == "helm" })
