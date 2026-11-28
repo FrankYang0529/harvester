@@ -6,6 +6,13 @@ source $SCRIPT_DIR/lib.sh
 UPGRADE_TMP_DIR=$HOST_DIR/usr/local/upgrade_tmp
 STATE_DIR=$HOST_DIR/run/initramfs/cos-state
 MAX_PODS=200
+# The ISO install and the prepare step put the system-agent-installer-rke2 image here.
+RKE2_INSTALLER_IMAGES_DIR=$HOST_DIR/var/lib/rancher/agent/images
+# COS_PERSISTENT is mounted on /usr/local, so the installer's run.sh installed RKE2 under
+# /opt/rke2 and moved its units to /etc/systemd/system.
+RKE2_INSTALL_PREFIX=/opt/rke2
+# run.sh keeps the RKE2 and proxy environment in this file and adds it to the unit it starts.
+RKE2_SA_ENV_FILE=/var/lib/rancher/rke2/system-agent-installer/rke2-sa.env
 
 cleanup_incomplete_state_file() {
   STATE_FILE=${STATE_DIR}/state.yaml
@@ -305,10 +312,6 @@ wait_evacuation_pdb_gone()
   done
 }
 
-recover_rancher_system_agent() {
-  chroot "$HOST_DIR" /bin/bash -c "rm -rf /run/systemd/system/rancher-system-agent.service.d && systemctl daemon-reload && systemctl restart rancher-system-agent.service"
-}
-
 wait_longhorn_engines() {
   local node_count=$(kubectl get nodes --selector=harvesterhci.io/managed=true,node-role.harvesterhci.io/witness!=true -o json | jq -r '.items | length')
 
@@ -366,8 +369,6 @@ wait_longhorn_engines() {
 }
 
 command_pre_drain() {
-  recover_rancher_system_agent
-
   wait_longhorn_engines
 
   # Shut down non-live migratable VMs
@@ -393,22 +394,82 @@ get_node_rke2_version() {
   kubectl get node $HARVESTER_UPGRADE_NODE_NAME -o yaml | yq -e e '.status.nodeInfo.kubeletVersion' -
 }
 
+# RKE2 doesn't show '-rcX' in nodeInfo, so we remove '-rcX' in $REPO_RKE2_VERSION.
+# Warning: we can't upgrade from a '-rcX' to another in the same minor version like v1.22.12-rc1+rke2r1 to v1.22.12-rc2+rke2r1.
+repo_rke2_version_without_rc() {
+  echo -n $REPO_RKE2_VERSION | sed 's/-rc[[:digit:]]*//g'
+}
+
+# Install $REPO_RKE2_VERSION from the preloaded system-agent-installer-rke2 image and restart
+# RKE2 once, as the image's run.sh did when CAPR ran it through rancher-system-agent.
 upgrade_rke2() {
-  patch_file=$(mktemp -p $UPGRADE_TMP_DIR)
+  if [ "$(get_node_rke2_version)" = "$(repo_rke2_version_without_rc)" ]; then
+    echo "Node $HARVESTER_UPGRADE_NODE_NAME already runs RKE2 $REPO_RKE2_VERSION."
+    return
+  fi
 
-cat > $patch_file <<EOF
-spec:
-  kubernetesVersion: $REPO_RKE2_VERSION
-  rkeConfig: {}
-EOF
+  # A re-run of this Job must not restart RKE2 again while the restarted kubelet catches up.
+  local stamp="$HARVESTER_UPGRADE_NAME $REPO_RKE2_VERSION"
+  local stamp_file="$UPGRADE_TMP_DIR/rke2-upgrade-stamp"
+  if [ -f "$stamp_file" ] && [ "$(cat "$stamp_file")" = "$stamp" ]; then
+    echo "RKE2 $REPO_RKE2_VERSION is already installed and restarted."
+    return
+  fi
 
-  kubectl patch clusters.provisioning.cattle.io local -n fleet-local --patch-file $patch_file --type merge
+  local service
+  if chroot "$HOST_DIR" systemctl is-active --quiet rke2-server; then
+    service=rke2-server
+  elif chroot "$HOST_DIR" systemctl is-active --quiet rke2-agent; then
+    service=rke2-agent
+  else
+    echo "[ERROR] Neither rke2-server nor rke2-agent is active."
+    exit 1
+  fi
+
+  if [ ! -x "$HOST_DIR$RKE2_INSTALL_PREFIX/bin/rke2" ]; then
+    echo "[ERROR] RKE2 is not installed under $RKE2_INSTALL_PREFIX."
+    exit 1
+  fi
+
+  local tag=${REPO_RKE2_VERSION//+/-}
+  local image
+  image=$(grep -h "/system-agent-installer-rke2:${tag}\$" "$RKE2_INSTALLER_IMAGES_DIR"/*.txt 2>/dev/null | head -n 1)
+  if [ -z "$image" ]; then
+    echo "[ERROR] No system-agent-installer-rke2:$tag image is listed in $RKE2_INSTALLER_IMAGES_DIR."
+    exit 1
+  fi
+
+  local installer_dir="$UPGRADE_TMP_DIR/rke2-installer"
+  rm -rf "$installer_dir"
+  mkdir -p "$installer_dir"
+  wharfie --images-dir "$RKE2_INSTALLER_IMAGES_DIR" "$image" "$installer_dir"
+
+  # The environment that run.sh gives install.sh. INSTALL_RKE2_EXEC=agent is what CAPR set for workers.
+  local install_env=(
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    "RKE2_DATA_DIR=/var/lib/rancher/rke2"
+    "INSTALL_RKE2_ARTIFACT_PATH=${installer_dir#"$HOST_DIR"}"
+    "INSTALL_RKE2_TAR_PREFIX=$RKE2_INSTALL_PREFIX"
+  )
+  if [ "$service" = "rke2-agent" ]; then
+    install_env+=("INSTALL_RKE2_EXEC=agent")
+  fi
+  chroot "$HOST_DIR" env -i "${install_env[@]}" sh "${installer_dir#"$HOST_DIR"}/installer.sh"
+
+  # install.sh rewrites the units, which drops the line run.sh added for the proxy environment.
+  local unit_file="$HOST_DIR/etc/systemd/system/$service.service"
+  if [ -f "$HOST_DIR$RKE2_SA_ENV_FILE" ] && ! grep -qxF "EnvironmentFile=-$RKE2_SA_ENV_FILE" "$unit_file"; then
+    echo "EnvironmentFile=-$RKE2_SA_ENV_FILE" >> "$unit_file"
+  fi
+
+  chroot "$HOST_DIR" systemctl daemon-reload
+  chroot "$HOST_DIR" systemctl --no-block restart "$service"
+  echo "$stamp" > "$stamp_file"
+  rm -rf "$installer_dir"
 }
 
 wait_rke2_upgrade() {
-  # RKE2 doesn't show '-rcX' in nodeInfo, so we remove '-rcX' in $REPO_RKE2_VERSION.
-  # Warning: we can't upgrade from a '-rcX' to another in the same minor version like v1.22.12-rc1+rke2r1 to v1.22.12-rc2+rke2r1.
-  REPO_RKE2_VERSION_WITHOUT_RC=$(echo -n $REPO_RKE2_VERSION | sed 's/-rc[[:digit:]]*//g')
+  REPO_RKE2_VERSION_WITHOUT_RC=$(repo_rke2_version_without_rc)
   until [ "$(get_node_rke2_version)" = "$REPO_RKE2_VERSION_WITHOUT_RC" ]
   do
     echo "Waiting for RKE2 to be upgraded..."
@@ -903,14 +964,15 @@ command_post_drain() {
   wait_repo
   detect_repo
 
+  download_image_archives_from_repo "agent" "$RKE2_INSTALLER_IMAGES_DIR"
+  upgrade_rke2
+
   # update max-pods to 200
   set_max_pods
   set_reserved_resource
   set_rke2_device_permissions
   set_oem_cleanup_kubelet
   set_oem_ipv6_sysctl
-  # A post-drain signal from Rancher doesn't mean RKE2 agent/server is already patched and restarted
-  # Let's wait until the RKE2 settled.
   wait_rke2_upgrade
   clean_rke2_archives
 
@@ -925,8 +987,6 @@ command_post_drain() {
 
 command_single_node_upgrade() {
   echo "Upgrade single node"
-
-  recover_rancher_system_agent
 
   wait_repo
   detect_repo
@@ -956,6 +1016,7 @@ command_single_node_upgrade() {
   # switch ingress
   switch_ingress
   # Upgarde RKE2
+  download_image_archives_from_repo "agent" "$RKE2_INSTALLER_IMAGES_DIR"
   upgrade_rke2
 
   wait_rke2_upgrade

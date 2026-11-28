@@ -2,21 +2,15 @@ package upgrade
 
 import (
 	"context"
-	"fmt"
 	"time"
 
-	ctlcorev1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/core/v1"
-	"github.com/rancher/wrangler/v3/pkg/relatedresource"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/runtime"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
-	capiv1 "sigs.k8s.io/cluster-api/api/v1beta1"
 
-	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester/pkg/config"
 	"github.com/harvester/harvester/pkg/generated/clientset/versioned/scheme"
-	"github.com/harvester/harvester/pkg/util"
+	"github.com/harvester/harvester/pkg/util/drainhelper"
 )
 
 const (
@@ -26,68 +20,8 @@ const (
 	deploymentControllerName = "harvester-upgrade-deployment-controller"
 	settingControllerName    = "harvester-version-setting-controller"
 	vmImageControllerName    = "harvester-upgrade-vm-image-controller"
-	secretControllerName     = "harvester-upgrade-secret-controller"
 	nodeControllerName       = "harvester-upgrade-node-controller"
 )
-
-type handler struct {
-	nodeCache ctlcorev1.NodeCache
-}
-
-func (h *handler) NotifyUnpausedMachinePlanSecret(_ string, _ string, obj runtime.Object) ([]relatedresource.Key, error) {
-	upgrade, ok := obj.(*harvesterv1.Upgrade)
-	if !ok {
-		return nil, nil
-	}
-
-	if upgrade.DeletionTimestamp != nil || upgrade.Labels[harvesterLatestUpgradeLabel] != "true" {
-		return nil, nil
-	}
-
-	pauseMap, err := getNodeUpgradePauseMap(upgrade)
-	if err != nil {
-		return nil, err
-	}
-
-	if pauseMap == nil {
-		return nil, nil
-	}
-
-	machinePlanSecretKeys := make([]relatedresource.Key, len(pauseMap))
-	for nodeName, state := range pauseMap {
-		if state != util.NodeUnpause {
-			continue
-		}
-
-		// Skip the already-unpaused nodes
-		nodeUpgradeStatus, ok := upgrade.Status.NodeStatuses[nodeName]
-		if !ok {
-			continue
-		}
-		if nodeUpgradeStatus.State != nodeStateUpgradePaused {
-			continue
-		}
-
-		node, err := h.nodeCache.Get(nodeName)
-		if err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
-			}
-			return nil, err
-		}
-		machineName, ok := node.Annotations[capiv1.MachineAnnotation]
-		if !ok {
-			return nil, fmt.Errorf("machine name not found on node %s", node.Name)
-		}
-		key := relatedresource.Key{
-			Namespace: util.FleetLocalNamespaceName,
-			Name:      fmt.Sprintf("%s-machine-plan", machineName),
-		}
-		machinePlanSecretKeys = append(machinePlanSecretKeys, key)
-	}
-
-	return machinePlanSecretKeys, nil
-}
 
 func Register(ctx context.Context, management *config.Management, options config.Options) error {
 	if !options.HCIMode {
@@ -108,9 +42,6 @@ func Register(ctx context.Context, management *config.Management, options config
 	kubevirts := management.VirtFactory.Kubevirt().V1().KubeVirt()
 	services := management.CoreFactory.Core().V1().Service()
 	namespaces := management.CoreFactory.Core().V1().Namespace()
-	clusters := management.ProvisioningFactory.Provisioning().V1().Cluster()
-	machines := management.ClusterFactory.Cluster().V1beta1().Machine()
-	secrets := management.CoreFactory.Core().V1().Secret()
 	pvcs := management.CoreFactory.Core().V1().PersistentVolumeClaim()
 	lhSettings := management.LonghornFactory.Longhorn().V1beta2().Setting()
 	configMaps := management.CoreFactory.Core().V1().ConfigMap()
@@ -153,8 +84,6 @@ func Register(ctx context.Context, management *config.Management, options config
 		kubevirtCache:      kubevirts.Cache(),
 		serviceClient:      services,
 		pvcClient:          pvcs,
-		clusterClient:      clusters,
-		clusterCache:       clusters.Cache(),
 		lhSettingClient:    lhSettings,
 		lhSettingCache:     lhSettings.Cache(),
 		vmRestClient:       virtSubresourceClient,
@@ -183,16 +112,26 @@ func Register(ctx context.Context, management *config.Management, options config
 		planCache:      plans.Cache(),
 		upgradeClient:  upgrades,
 		upgradeCache:   upgrades.Cache(),
-		machineCache:   machines.Cache(),
-		secretClient:   secrets,
-		nodeClient:     nodes,
-		nodeCache:      nodes.Cache(),
 		jobClient:      jobs,
 		jobCache:       jobs.Cache(),
 		configMapCache: configMaps.Cache(),
 		settingCache:   settings.Cache(),
+		enqueueUpgrade: upgrades.Enqueue,
 	}
 	jobs.OnChange(ctx, jobControllerName, jobHandler.OnChanged)
+
+	controller.nodeUpgrader = &nodeUpgrader{
+		ctx:           ctx,
+		upgradeClient: upgrades,
+		nodeClient:    nodes,
+		nodeCache:     nodes.Cache(),
+		jobClient:     jobs,
+		jobCache:      jobs.Cache(),
+		drainNode: func(ctx context.Context, node *corev1.Node) error {
+			return drainhelper.DrainNodeWithTimeout(ctx, management.RestConfig, node, nodeDrainAttemptTimeout)
+		},
+		sendRestoreVMJob: jobHandler.sendRestoreVMJob,
+	}
 
 	deploymentHandler := &deploymentHandler{
 		upgradeClient: upgrades,
@@ -207,28 +146,10 @@ func Register(ctx context.Context, management *config.Management, options config
 	}
 	vmImages.OnChange(ctx, vmImageControllerName, vmImageHandler.OnChanged)
 
-	secretHandler := &secretHandler{
-		namespace:        options.Namespace,
-		upgradeClient:    upgrades,
-		upgradeCache:     upgrades.Cache(),
-		jobClient:        jobs,
-		jobCache:         jobs.Cache(),
-		machineCache:     machines.Cache(),
-		secretController: secrets,
-	}
-	secrets.OnChange(ctx, secretControllerName, secretHandler.OnChanged)
-
 	nodeHandler := &nodeHandler{
-		namespace:     options.Namespace,
-		nodeClient:    nodes,
-		nodeCache:     nodes.Cache(),
-		upgradeClient: upgrades,
-		upgradeCache:  upgrades.Cache(),
-		secretClient:  secrets,
-		nodeEnqueueAfter: func(nodeName string, timeout time.Duration) {
-			nodes.EnqueueAfter(nodeName, timeout)
-		},
-		sendRestoreVMJob: jobHandler.sendRestoreVMJob,
+		namespace:      options.Namespace,
+		upgradeCache:   upgrades.Cache(),
+		enqueueUpgrade: upgrades.Enqueue,
 	}
 	nodes.OnChange(ctx, nodeControllerName, nodeHandler.OnChanged)
 
@@ -246,11 +167,6 @@ func Register(ctx context.Context, management *config.Management, options config
 		addonCache:   addons.Cache(),
 	}
 	addons.OnChange(ctx, "harvester-descheduler-addon-controller", addOnHandler.OnChanged)
-
-	h := &handler{
-		nodeCache: nodes.Cache(),
-	}
-	relatedresource.Watch(ctx, "watch-upgrade", h.NotifyUnpausedMachinePlanSecret, secrets, upgrades)
 
 	go versionSyncer.start()
 

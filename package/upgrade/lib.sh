@@ -35,18 +35,19 @@ detect_repo()
   # Releases built before serverFlavor was introduced are community builds
   REPO_SERVER_FLAVOR=$(yq e '.serverFlavor // "community"' $release_file)
   REPO_RKE2_VERSION=$(yq -e e '.kubernetes' $release_file)
-  REPO_RANCHER_VERSION=$(yq -e e '.rancher' $release_file)
+  # Releases without the embedded Rancher have no rancher or rancherDependencies keys.
+  REPO_RANCHER_VERSION=$(yq e '.rancher // ""' $release_file)
   REPO_RANCHER_SYSTEM_DEFAULT_REGISTRY=$(yq e '.rancherSystemDefaultRegistry // ""' $release_file)
   REPO_HARVESTER_SYSTEM_DEFAULT_REGISTRY=$(yq e '.harvesterSystemDefaultRegistry // ""' $release_file)
   REPO_MONITORING_CHART_VERSION=$(yq -e e '.monitoringChart' $release_file)
   REPO_LOGGING_CHART_VERSION=$(yq -e e '.loggingChart' $release_file)
   REPO_LOGGING_CHART_HARVESTER_EVENTROUTER_VERSION=$(yq -e e '.loggingChartHarvesterEventRouter' $release_file)
-  REPO_FLEET_CHART_VERSION=$(yq -e e '.rancherDependencies.fleet.chart' $release_file)
-  REPO_FLEET_APP_VERSION=$(yq -e e '.rancherDependencies.fleet.app' $release_file)
-  REPO_FLEET_CRD_CHART_VERSION=$(yq -e e '.rancherDependencies.fleet-crd.chart' $release_file)
-  REPO_FLEET_CRD_APP_VERSION=$(yq -e e '.rancherDependencies.fleet-crd.app' $release_file)
-  REPO_RANCHER_WEBHOOK_CHART_VERSION=$(yq -e e '.rancherDependencies.rancher-webhook.chart' $release_file)
-  REPO_RANCHER_WEBHOOK_APP_VERSION=$(yq -e e '.rancherDependencies.rancher-webhook.app' $release_file)
+  REPO_FLEET_CHART_VERSION=$(yq e '.rancherDependencies.fleet.chart // ""' $release_file)
+  REPO_FLEET_APP_VERSION=$(yq e '.rancherDependencies.fleet.app // ""' $release_file)
+  REPO_FLEET_CRD_CHART_VERSION=$(yq e '.rancherDependencies.fleet-crd.chart // ""' $release_file)
+  REPO_FLEET_CRD_APP_VERSION=$(yq e '.rancherDependencies.fleet-crd.app // ""' $release_file)
+  REPO_RANCHER_WEBHOOK_CHART_VERSION=$(yq e '.rancherDependencies.rancher-webhook.chart // ""' $release_file)
+  REPO_RANCHER_WEBHOOK_APP_VERSION=$(yq e '.rancherDependencies.rancher-webhook.app // ""' $release_file)
   REPO_KUBEVIRT_VERSION=$(yq -e e '.kubevirt' $release_file)
   # Value could be: 1. valid version string; 2. empty string
   REPO_HARVESTER_MIN_UPGRADABLE_VERSION=$(yq e '.minUpgradableVersion' $release_file)
@@ -68,11 +69,6 @@ detect_repo()
 
   if [ -z "$REPO_RKE2_VERSION" ]; then
     echo "[ERROR] Fail to get RKE2 version from upgrade repo."
-    exit 1
-  fi
-
-  if [ -z "$REPO_RANCHER_VERSION" ]; then
-    echo "[ERROR] Fail to get Rancher version from upgrade repo."
     exit 1
   fi
 
@@ -108,36 +104,6 @@ detect_repo()
 
   if [ -z "$REPO_LOGGING_CHART_HARVESTER_EVENTROUTER_VERSION" ]; then
     echo "[ERROR] Fail to get logging chart harvester eventrouter version from upgrade repo."
-    exit 1
-  fi
-
-  if [ -z "$REPO_FLEET_CHART_VERSION" ]; then
-    echo "[ERROR] Fail to get fleet chart version from upgrade repo."
-    exit 1
-  fi
-
-  if [ -z "$REPO_FLEET_APP_VERSION" ]; then
-    echo "[ERROR] Fail to get fleet app version from upgrade repo."
-    exit 1
-  fi
-
-  if [ -z "$REPO_FLEET_CRD_CHART_VERSION" ]; then
-    echo "[ERROR] Fail to get fleet-crd chart version from upgrade repo."
-    exit 1
-  fi
-
-  if [ -z "$REPO_FLEET_CRD_APP_VERSION" ]; then
-    echo "[ERROR] Fail to get fleet-crd app version from upgrade repo."
-    exit 1
-  fi
-
-  if [ -z "$REPO_RANCHER_WEBHOOK_CHART_VERSION" ]; then
-    echo "[ERROR] Fail to get rancher-webhook chart version from upgrade repo."
-    exit 1
-  fi
-
-  if [ -z "$REPO_RANCHER_WEBHOOK_APP_VERSION" ]; then
-    echo "[ERROR] Fail to get rancher-webhook app version from upgrade repo."
     exit 1
   fi
 
