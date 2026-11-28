@@ -901,13 +901,22 @@ func (c *fakeCluster) helm(args []string) (string, error) {
 		if !ok {
 			return "", fmt.Errorf("Error: release: not found")
 		}
-		revision, status, version := releaseState(obj)
+		revision, status, _ := releaseState(obj)
 		if jsonOut {
+			// helm v4, which the upgrade image ships, prints no chart here.
 			b, _ := json.Marshal(object{"name": release, "namespace": namespace, "version": revision,
-				"info": object{"status": status}, "chart": object{"metadata": object{"version": version}}})
+				"info": object{"status": status}, "manifest": "", "apply_method": "ssa"})
 			return string(b) + "\n", nil
 		}
 		return "STATUS: " + status + "\n", nil
+	case "get metadata":
+		if !ok {
+			return "", fmt.Errorf("Error: release: not found")
+		}
+		revision, status, version := releaseState(obj)
+		b, _ := json.Marshal(object{"name": release, "chart": obj["chart"], "version": version, "appVersion": version,
+			"namespace": namespace, "revision": revision, "status": status, "deployedAt": "2026-11-28T18:23:30Z"})
+		return string(b) + "\n", nil
 	case "get values":
 		if !ok {
 			return "", fmt.Errorf("Error: release: not found")

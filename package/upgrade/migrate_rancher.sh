@@ -755,10 +755,12 @@ apply_helmchart() {
 }
 
 # release_state NAMESPACE NAME prints "REVISION STATUS CHART-VERSION" of a helm release, or nothing.
+# helm get metadata prints all three in helm v3.13 and later and in helm v4, whose status JSON has
+# no chart.
 release_state() {
   local out
-  out=$(helm status "$2" -n "$1" -o json 2>/dev/null) || return 0
-  jq -r '"\(.version) \(.info.status) \(.chart.metadata.version)"' <<<"$out"
+  out=$(helm get metadata "$2" -n "$1" -o json 2>/dev/null) || return 0
+  jq -r '"\(.revision) \(.status) \(.version)"' <<<"$out"
 }
 
 # release_deployed NAMESPACE NAME VERSION AFTER succeeds when the release runs chart VERSION in a
