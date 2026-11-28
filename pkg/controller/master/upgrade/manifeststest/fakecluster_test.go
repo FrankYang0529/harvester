@@ -301,7 +301,7 @@ func parseKubectl(args []string) (*kubectlArgs, error) {
 			k.replicas = value(&i, strings.TrimPrefix(a, "--replicas"))
 		case strings.HasPrefix(a, "--dry-run"):
 			k.dryRun = strings.TrimPrefix(a, "--dry-run=")
-		case a == "--overwrite" || a == "--overwrite=true" || a == "--wait" || a == "--wait=true":
+		case a == "--overwrite" || a == "--overwrite=true" || a == "--wait" || a == "--wait=true" || a == "-w" || strings.HasPrefix(a, "--watch"):
 		case strings.HasPrefix(a, "-"):
 			return nil, fmt.Errorf("fake kubectl: unsupported flag %s", a)
 		default:
@@ -348,6 +348,8 @@ func (c *fakeCluster) kubectl(args []string) (string, error) {
 		return c.kubectlDelete(k, resource, names, args)
 	case "scale":
 		return c.kubectlScale(k, resource, names, args)
+	case "rollout":
+		return "", nil
 	case "exec":
 		if _, ok := c.get("pods", k.namespace, k.pos[1]); !ok {
 			return "", fmt.Errorf("Error from server (NotFound): pods %q not found", k.pos[1])
@@ -475,7 +477,7 @@ func (c *fakeCluster) kubectlWrite(verb string, k *kubectlArgs, args []string) (
 	after := obj
 	if exists {
 		if verb == "apply" {
-			after = mergePatch(before, obj).(object)
+			after = mergePatch(deepCopy(before), obj).(object)
 		} else if status, ok := before["status"]; ok {
 			after["status"] = status
 		}
@@ -486,7 +488,7 @@ func (c *fakeCluster) kubectlWrite(verb string, k *kubectlArgs, args []string) (
 		return "", err
 	}
 	c.store(resource, before, after)
-	return fmt.Sprintf("%s/%s %sd\n", resource, name, verb), nil
+	return fmt.Sprintf("%s/%s %s\n", resource, name, map[string]string{"create": "created", "replace": "replaced", "apply": "configured"}[verb]), nil
 }
 
 func (c *fakeCluster) kubectlPatch(k *kubectlArgs, resource string, names []string, args []string) (string, error) {

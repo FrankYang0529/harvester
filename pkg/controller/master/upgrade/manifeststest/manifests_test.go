@@ -23,6 +23,13 @@ const (
 	sourceChartVersion = "1.9.1"
 	targetChartVersion = "1.11.0"
 	vip                = "192.168.100.10"
+	kubevirtVersion    = "1.9.1-150700.3.5"
+
+	// The repo values that detect_repo and detect_upgrade read from the upgrade repo and the
+	// Upgrade, for tests that run upgrade steps of today.
+	repoValues = "REPO_HARVESTER_VERSION=v1.11.0; REPO_OS_VERSION=v1.11.0; REPO_HARVESTER_CHART_VERSION=" + targetChartVersion +
+		"; REPO_KUBEVIRT_VERSION=" + kubevirtVersion +
+		"; REPO_MONITORING_CHART_VERSION=108.0.0; REPO_LOGGING_CHART_VERSION=108.0.0; UPGRADE_PREVIOUS_VERSION=v1.9.1; "
 )
 
 func TestMain(m *testing.M) {
@@ -207,6 +214,13 @@ func (f *fixture) types() {
 	f.add("nodes", "v1", "Node", "", "witness", object{"metadata": object{"labels": labels(
 		"kubernetes.io/hostname", "witness", "node-role.kubernetes.io/etcd", "true",
 		"node-role.harvesterhci.io/witness", "true", "harvesterhci.io/managed", "true")}})
+	f.add("deployments", "apps/v1", "Deployment", "cattle-system", "harvester-cluster-repo", object{})
+	f.add("storageclasses", "storage.k8s.io/v1", "StorageClass", "", "harvester-longhorn", object{"metadata": object{
+		"annotations": labels("storageclass.kubernetes.io/is-default-class", "true")}})
+	f.add("settings.longhorn.io", "longhorn.io/v1beta2", "Setting", "longhorn-system", "node-drain-policy", object{"value": "allow-if-replica-is-stopped"})
+	f.add("settings.longhorn.io", "longhorn.io/v1beta2", "Setting", "longhorn-system", "detach-manually-attached-volumes-when-cordoned", object{"value": "true"})
+	f.add("kubevirts.kubevirt.io", "kubevirt.io/v1", "KubeVirt", "harvester-system", "kubevirt", object{
+		"status": object{"phase": "Deployed", "observedKubeVirtVersion": kubevirtVersion}})
 	for _, chart := range []string{"harvester", "harvester-crd", "rancher-monitoring-crd", "rancher-logging-crd"} {
 		f.add(managedCharts, "management.cattle.io/v3", "ManagedChart", "fleet-local", chart, object{
 			"metadata": object{"generation": float64(1)},
@@ -261,7 +275,7 @@ func rancherCluster(t *testing.T) *fixture {
 		"data": object{"tls.crt": b64("-----BEGIN CERTIFICATE-----\nrancher CA\n-----END CERTIFICATE-----\n"), "tls.key": b64("rancher CA key")},
 	})
 	f.add("clusters.management.cattle.io", "management.cattle.io/v3", "Cluster", "", "local", object{"status": object{"provider": "rke2"}})
-	f.add("ingresses", "networking.k8s.io/v1", "Ingress", "cattle-system", "rancher-expose", object{})
+	f.add("ingresses", "networking.k8s.io/v1", "Ingress", "cattle-system", "rancher-expose", object{"spec": object{"ingressClassName": "traefik"}})
 	f.add("apiservices", "apiregistration.k8s.io/v1", "APIService", "", "v1.ext.cattle.io", object{})
 	for _, s := range []string{"rancher", "rancher-internal", "imperative-api-extension"} {
 		f.add("services", "v1", "Service", "cattle-system", s, object{})
@@ -659,4 +673,95 @@ func TestFreezeWithoutRancher(t *testing.T) {
 	f.mustRun(t, "migrate_rancher_freeze_capi")
 
 	assert.Empty(t, f.changes(t))
+}
+
+// mainSteps replaces the steps of main that the tests do not drive with stubs that log their
+// name among the changes. The migration steps and the ManagedChart steps run as they are.
+const mainSteps = `
+wait_repo() { :; }
+detect_repo() { ` + repoValues + ` }
+detect_upgrade() { :; }
+step() { printf '{"tool":"step","name":"%s"}\n' "$1" >>"$FAKE_CLUSTER_STATE/mutations.log"; }
+for s in pre_upgrade_manifest disable_kubevirt_workload_live_migration upgrade_harvester_cluster_repo \
+  apply_extra_nonversion_manifests wait_longhorn_upgrade apply_extra_manifests upgrade_addons wait_for_fleet_bundles; do
+  eval "$s() { step $s; }"
+done
+`
+
+// index returns the position of the first change that matches, or -1.
+func index(changes []mutation, match func(mutation) bool) int {
+	for i, c := range changes {
+		if match(c) {
+			return i
+		}
+	}
+	return -1
+}
+
+func isWrite(resource, namespace, name string) func(mutation) bool {
+	return func(c mutation) bool {
+		return c.Resource == resource && c.Namespace == namespace && c.Name == name && c.Verb != "delete"
+	}
+}
+
+// chartSwitch matches the change that moves the harvester ManagedChart to the target version.
+func chartSwitch(c mutation) bool {
+	if c.Resource != managedCharts || c.Name != "harvester" {
+		return false
+	}
+	var body object
+	_ = json.Unmarshal(c.Body, &body)
+	return mapAt(body, "spec")["version"] == targetChartVersion
+}
+
+func TestChartSwitchKeepsTheIngressOffWhileRancherServesTheUI(t *testing.T) {
+	f := rancherCluster(t)
+
+	f.mustRun(t, repoValues+"upgrade_harvester")
+
+	spec := mapAt(f.object(t, managedCharts, "fleet-local", "harvester"), "spec")
+	assert.Equal(t, targetChartVersion, spec["version"])
+	assert.Equal(t, false, mapAt(mapAt(spec, "values"), "ingress")["enabled"])
+	assert.False(t, f.exists("ingresses", "harvester-system", "harvester"), "rancher-expose still serves the UI")
+}
+
+func TestChartSwitchWithoutRancherKeepsTheIngress(t *testing.T) {
+	f := harvesterCluster(t)
+
+	f.mustRun(t, repoValues+"upgrade_harvester; ensure_ingress_class_name; upgrade_harvester_cluster_repo")
+
+	assert.NotContains(t, mapAt(mapAt(f.object(t, managedCharts, "fleet-local", "harvester"), "spec"), "values"), "ingress")
+	assert.True(t, f.exists("ingresses", "harvester-system", "harvester"))
+	for _, c := range f.changes(t) {
+		assert.NotEqual(t, "ingresses", c.Resource, "nothing touches an Ingress")
+	}
+}
+
+func TestMainCopiesAndFreezesBeforeTheChartSwitch(t *testing.T) {
+	f := rancherCluster(t)
+
+	f.mustRun(t, mainSteps+"main")
+
+	changes := f.changes(t)
+	sw := index(changes, chartSwitch)
+	require.GreaterOrEqual(t, sw, 0, "the harvester chart moves to the target version")
+	for _, before := range []struct {
+		what  string
+		match func(mutation) bool
+	}{
+		{"the preflight record", isWrite("configmaps", "harvester-system", "harvester-rancher-migration")},
+		{"the admin credential", isWrite("secrets", "harvester-system", "harvester-admin")},
+		{"the cluster token", isWrite("secrets", "harvester-system", "harvester-cluster-token")},
+		{"the ingress CA", isWrite("secrets", "cattle-system", "tls-harvester-ingress-ca")},
+		{"the CAPI pause", isWrite("clusters.cluster.x-k8s.io", "fleet-local", "local")},
+		{"the last Machine freeze", isWrite("machines.cluster.x-k8s.io", "fleet-local", "custom-4")},
+		{"the local-rke-state owner removal", isWrite("secrets", "fleet-local", "local-rke-state")},
+	} {
+		i := index(changes, before.match)
+		require.GreaterOrEqual(t, i, 0, before.what)
+		assert.Less(t, i, sw, "%s comes before the chart switch", before.what)
+	}
+	var body object
+	require.NoError(t, json.Unmarshal(changes[sw].Body, &body))
+	assert.Equal(t, false, mapAt(mapAt(mapAt(body, "spec"), "values"), "ingress")["enabled"])
 }
