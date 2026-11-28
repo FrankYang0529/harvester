@@ -30,6 +30,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/harvester/harvester/pkg/api"
+	"github.com/harvester/harvester/pkg/auth"
 	"github.com/harvester/harvester/pkg/config"
 	"github.com/harvester/harvester/pkg/controller/admission"
 	"github.com/harvester/harvester/pkg/controller/global"
@@ -259,8 +260,9 @@ func (s *HarvesterServer) generateSteveServer(options config.Options) error {
 	s.steve.APIServer.Parser = dynamicURLBuilderParse
 	apiroot.Register(s.steve.BaseSchemas, []string{"v1", "v1/harvester"}, "proxy:/apis")
 
-	authMiddleware := steveauth.ToMiddleware(steveauth.AuthenticatorFunc(steveauth.AlwaysAdmin))
-	s.Handler = authMiddleware(s.steve)
+	secrets := scaled.CoreFactory.Core().V1().Secret()
+	authManager := auth.NewManager(options.Namespace, secrets, secrets.Cache())
+	s.Handler = authManager.Middleware(s.steve)
 
 	s.startHooks = []StartHook{
 		indexeres.Setup,

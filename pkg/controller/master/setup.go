@@ -8,6 +8,7 @@ import (
 
 	"github.com/harvester/harvester/pkg/config"
 	"github.com/harvester/harvester/pkg/controller/master/addon"
+	"github.com/harvester/harvester/pkg/controller/master/authtoken"
 	"github.com/harvester/harvester/pkg/controller/master/backup"
 	"github.com/harvester/harvester/pkg/controller/master/image"
 	"github.com/harvester/harvester/pkg/controller/master/ingresscert"
@@ -40,6 +41,7 @@ type registerFunc func(context.Context, *config.Management, config.Options) erro
 
 var registerFuncs = []registerFunc{
 	addon.Register,
+	authtoken.Register,
 	backup.RegisterBackup,
 	backup.RegisterBackupBackingImage,
 	backup.RegisterBackupMetadata,
