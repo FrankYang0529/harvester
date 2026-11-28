@@ -1007,26 +1007,45 @@ DEPENDENT_KINDS="secrets configmaps serviceaccounts roles.rbac.authorization.k8s
 clusterroles.rbac.authorization.k8s.io clusterrolebindings.rbac.authorization.k8s.io namespaces deployments
 clusters.management.cattle.io clusters.fleet.cattle.io bundles.fleet.cattle.io managedcharts.management.cattle.io"
 
-# capr_dependents_problems prints every object that the garbage collector would delete with the
-# CAPR objects and that the cluster still needs. Rancher's own
-# objects are allowed. It logs every dependent, so the list can be compared with the live cluster.
-capr_dependents_problems() {
-  local uids="[]" resource namespace objects kind
-  while read -r resource namespace; do
-    objects=$(kube_list "$resource" "$namespace") || exit 1
-    uids=$(jq -c --argjson objects "$objects" '. + [$objects[].metadata.uid]' <<<"$uids")
-  done <<<"$CAPR_OBJECTS"
+# dependents_report UIDS NAMESPACES prints, for every object that the garbage collector would delete
+# after the objects with the UIDS (a JSON array), "kind namespace/name<TAB>allowed|needed"
+# per line. Rancher's own Secrets, ConfigMaps, service accounts and RBAC in the
+# NAMESPACES (a JSON array), and cluster RBAC, are allowed. Everything else the cluster needs.
+dependents_report() {
+  local kind objects
   for kind in $DEPENDENT_KINDS; do
     objects=$(kube_list "$kind") || exit 1
-    jq -r --arg kind "$kind" --argjson uids "$uids" '.[]
+    jq -r --arg kind "$kind" --argjson uids "$1" --argjson namespaces "$2" '.[]
       | select(.metadata.ownerReferences // [] | any(.uid as $u | $uids | index($u)))
       | (.metadata.namespace // "") as $ns
       | "\($kind) \(if $ns == "" then "" else $ns + "/" end)\(.metadata.name)\t\(
-          if ($kind | test("^(secrets|configmaps|serviceaccounts|roles|rolebindings)")) and ($ns | IN("fleet-local", "local", "cattle-system"))
+          if ($kind | test("^(secrets|configmaps|serviceaccounts|roles|rolebindings)")) and ($namespaces | index($ns))
             and ($kind + "/" + $ns + "/" + .metadata.name) != "secrets/fleet-local/local-rke-state" then "allowed"
           elif ($kind | test("^cluster(roles|rolebindings)\\.")) then "allowed"
           else "needed" end)"' <<<"$objects"
   done
+}
+
+# refuse_needed_dependents REPORT WHAT logs each dependent of a dependents_report, and fails before
+# anything is deleted when one of them is needed.
+refuse_needed_dependents() {
+  local line needed
+  while IFS= read -r line; do
+    [ -z "$line" ] || migration_log "the garbage collector deletes ${line%$'\t'*} (${line##*$'\t'})"
+  done <<<"$1"
+  needed=$(grep $'\tneeded$' <<<"$1" | cut -f1 | paste -sd, - || true)
+  [ -z "$needed" ] || migration_fail "$2 would delete what the cluster needs: $needed"
+}
+
+# capr_dependents_problems prints the dependents_report of the CAPR objects and logs it, so the
+# list can be compared with the live cluster.
+capr_dependents_problems() {
+  local uids="[]" resource namespace objects
+  while read -r resource namespace; do
+    objects=$(kube_list "$resource" "$namespace") || exit 1
+    uids=$(jq -c --argjson objects "$objects" '. + [$objects[].metadata.uid]' <<<"$uids")
+  done <<<"$CAPR_OBJECTS"
+  dependents_report "$uids" '["fleet-local", "local", "cattle-system"]'
 }
 
 # node_state prints, per node, its UID and whether it is cordoned, as sorted "key<TAB>value" lines.
@@ -1041,7 +1060,7 @@ node_state() {
 # etcd member, while their objects go. The fleet Cluster no longer uses local-kubeconfig, the
 # Secret that the provisioning Cluster owns, since migrate_rancher_adopt_charts.
 migrate_rancher_remove_capi() {
-  local cluster dependents needed before after machines name kind crds crd nodes problems="" members etcd line key want
+  local cluster dependents before after machines name kind crds crd nodes problems="" members etcd line key want
   embedded_rancher_present || return 0
   rancher_pods_gone || migration_fail "Rancher still runs, and deleting CAPR objects would make it remove etcd members"
   cluster=$(kube_get clusters.fleet.cattle.io fleet-local local) || exit 1
@@ -1049,11 +1068,7 @@ migrate_rancher_remove_capi() {
     migration_fail "fleet still reaches the local cluster through local-kubeconfig, which goes with the provisioning Cluster"
 
   dependents=$(capr_dependents_problems) || exit 1
-  while IFS= read -r line; do
-    [ -z "$line" ] || migration_log "the garbage collector deletes ${line%$'\t'*} (${line##*$'\t'})"
-  done <<<"$dependents"
-  needed=$(grep $'\tneeded$' <<<"$dependents" | cut -f1 | paste -sd, - || true)
-  [ -z "$needed" ] || migration_fail "deleting the CAPR objects would delete what the cluster needs: $needed"
+  refuse_needed_dependents "$dependents" "deleting the CAPR objects"
 
   before=$(record_get capiRemovalBaseline) || exit 1
   if [ -z "$before" ]; then
@@ -1144,4 +1159,134 @@ migrate_rancher_remove_capi() {
     migration_fail "removing CAPI and CAPR changed the nodes or the etcd members"
   fi
   migration_log "turtles, CAPI and CAPR are removed; the nodes and the etcd members are unchanged"
+}
+
+# The CRD names and globs that a cluster without Rancher keeps, from hack/rancher-free.
+RANCHER_FREE_ALLOWED_CRDS=${RANCHER_FREE_ALLOWED_CRDS:-/usr/local/share/rancher-migration/allowed-crds.txt}
+
+# The groups of Rancher's CRDs, as invariants.sh checks them.
+JQ_RANCHER_GROUP='def rancher_group: . == "cattle.io" or endswith(".cattle.io") or . == "cluster.x-k8s.io" or endswith(".cluster.x-k8s.io");'
+# What CAPI, CAPR and provisioning need. An external Rancher's agent may use every other group.
+JQ_CAPR_GROUP='def capr_group: IN("provisioning.cattle.io", "rke.cattle.io", "rke-machine.cattle.io", "rke-machine-config.cattle.io", "turtles-capi.cattle.io", "cluster.x-k8s.io") or endswith(".cluster.x-k8s.io");'
+
+# rancher_crds_to_remove EXTERNAL prints the names of the Rancher CRDs that allowed-crds.txt does
+# not keep. On a cluster that an external Rancher imported, its agent runs Rancher in agent mode,
+# which needs most of them, so only the CAPI, CAPR and provisioning ones go.
+rancher_crds_to_remove() {
+  local crds name pattern keep
+  local -a allowed=()
+  [ -r "$RANCHER_FREE_ALLOWED_CRDS" ] || migration_fail "cannot read $RANCHER_FREE_ALLOWED_CRDS"
+  while IFS= read -r pattern; do
+    pattern=${pattern%%#*}
+    pattern=${pattern//[[:space:]]/}
+    [ -z "$pattern" ] || allowed+=("$pattern")
+  done <"$RANCHER_FREE_ALLOWED_CRDS"
+  crds=$(kube_list customresourcedefinitions) || exit 1
+  for name in $(jq -r --arg external "$1" "$JQ_RANCHER_GROUP$JQ_CAPR_GROUP"'.[]
+    | select(.spec.group | rancher_group) | select($external != "true" or (.spec.group | capr_group)) | .metadata.name' <<<"$crds"); do
+    keep=false
+    for pattern in "${allowed[@]}"; do
+      # shellcheck disable=SC2053 # the entry is a glob
+      if [[ $name == $pattern ]]; then
+        keep=true
+        break
+      fi
+    done
+    [ "$keep" = true ] || echo "$name"
+  done
+}
+
+# The Namespaces that only Rancher used.
+RANCHER_NAMESPACES="local cattle-global-data cattle-global-nt cattle-ui-plugin-system cattle-provisioning-capi-system cattle-tokens"
+
+# rancher_namespaces_to_remove EXTERNAL prints the Rancher Namespaces to delete. Rancher's password
+# Secrets go once Harvester holds admin's credential, and the impersonation Namespace stays
+# for an external Rancher.
+rancher_namespaces_to_remove() {
+  local admin
+  echo "$RANCHER_NAMESPACES"
+  admin=$(kube_get secrets "$MIGRATION_NAMESPACE" harvester-admin) || exit 1
+  if [ -n "$admin" ] && jq -e '(.data.password // "") != "" and (.data.username // "" | @base64d) == "admin"' <<<"$admin" >/dev/null; then
+    echo cattle-local-user-passwords
+  else
+    migration_log "WARNING: $MIGRATION_NAMESPACE/harvester-admin holds no admin password, so cattle-local-user-passwords stays" >&2
+  fi
+  [ "$1" = true ] || echo cattle-impersonation-system
+}
+
+# rancher_critical_users prints the pods that run with Rancher's PriorityClass.
+rancher_critical_users() {
+  local pods
+  pods=$(kube_list pods) || exit 1
+  jq -r '[.[] | select(.spec.priorityClassName == "rancher-critical") | "\(.metadata.namespace)/\(.metadata.name)"] | join(" ")' <<<"$pods"
+}
+
+# keep_rancher_critical recreates PriorityClass rancher-critical from the record when pods still
+# run with it. The rancher release deletes it with the release, and a new pod of such an owner
+# would be rejected without it.
+keep_rancher_critical() {
+  local saved users manifest
+  saved=$(record_get rancherCriticalPriorityClass) || exit 1
+  [ -n "$saved" ] || return 0
+  [ -z "$(kube_get priorityclasses.scheduling.k8s.io "" rancher-critical)" ] || return 0
+  users=$(rancher_critical_users) || exit 1
+  [ -n "$users" ] || return 0
+  manifest=$(mktemp --suffix=.json)
+  printf '%s\n' "$saved" >"$manifest"
+  kubectl create -f "$manifest" >/dev/null
+  rm -f "$manifest"
+  migration_log "kept PriorityClass rancher-critical for $users"
+}
+
+namespace_deleted() {
+  [ -z "$(kube_get namespaces "" "$1")" ]
+}
+
+# Remove what is left of the embedded Rancher: its release without hooks, its CRDs except
+# the ones that a cluster without Rancher keeps, and its Namespaces.
+# The release is gone after the first run, so a rerun finds the rest through the record.
+migrate_rancher_remove_release() {
+  local external users saved crds names dependents uids="[]" crd objects namespaces ns status
+  [ -n "$(kube_get configmaps "$MIGRATION_NAMESPACE" "$MIGRATION_CONFIGMAP")" ] || return 0
+  external=$(record_get externalRancher) || exit 1
+  [ -z "$(kube_get deployments cattle-system cattle-cluster-agent)" ] || external=true
+
+  if helm status rancher -n cattle-system >/dev/null 2>&1; then
+    rancher_pods_gone || migration_fail "Rancher still runs"
+    [ -z "$(kube_get clusters.provisioning.cattle.io fleet-local local)" ] ||
+      migration_fail "the provisioning Cluster fleet-local/local remains, so CAPR is not removed yet"
+    users=$(rancher_critical_users) || exit 1
+    if [ -n "$users" ] && [ -z "$(record_get rancherCriticalPriorityClass)" ]; then
+      saved=$(kube_get priorityclasses.scheduling.k8s.io "" rancher-critical) || exit 1
+      [ -z "$saved" ] || record_set rancherCriticalPriorityClass "$(jq -c '{apiVersion: "scheduling.k8s.io/v1", kind: "PriorityClass",
+        metadata: {name: .metadata.name}, value, description, preemptionPolicy, globalDefault} | with_entries(select(.value != null))' <<<"$saved")"
+    fi
+    # The hooks would uninstall fleet and SUC with it (W1 C9).
+    helm uninstall rancher -n cattle-system --no-hooks
+  fi
+  keep_rancher_critical
+
+  namespaces=$(rancher_namespaces_to_remove "$external") || exit 1
+  names=$(rancher_crds_to_remove "$external") || exit 1
+  if [ -n "$names" ]; then
+    for crd in $names; do
+      objects=$(kube_list "$crd") || exit 1
+      uids=$(jq -c --argjson objects "$objects" '. + [$objects[].metadata.uid]' <<<"$uids")
+    done
+    # The Namespaces that go anyway may hold dependents too.
+    dependents=$(dependents_report "$uids" "$(jq -cn --arg ns "fleet-local cattle-system $namespaces" '[$ns | splits("\\s+")] | map(select(. != ""))')") || exit 1
+    refuse_needed_dependents "$dependents" "deleting Rancher's CRDs"
+    remove_crds ".[] | select(.metadata.name | IN($(jq -rRn '[inputs] | map(tojson) | join(", ")' <<<"$names")))"
+  fi
+
+  for ns in $namespaces; do
+    [ -z "$(kube_get namespaces "" "$ns")" ] || kubectl delete namespaces "$ns" --ignore-not-found --wait=false >/dev/null
+  done
+  for ns in $namespaces; do
+    if ! (wait_for 300 "Namespace $ns to be deleted" namespace_deleted "$ns"); then
+      status=$(kube_get namespaces "" "$ns") || exit 1
+      migration_fail "Namespace $ns is stuck: $(jq -r '[.status.conditions // [] | .[] | select(.status == "True") | .message] | join("; ")' <<<"${status:-null}")"
+    fi
+  done
+  migration_log "the rancher release, Rancher's CRDs and its Namespaces are removed"
 }

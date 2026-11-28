@@ -1329,6 +1329,8 @@ func (c *fakeCluster) deleteNamespace(ns object, cascade string) {
 	if meta["deletionTimestamp"] == nil {
 		meta["deletionTimestamp"] = "2026-11-27T00:00:00Z"
 		meta["fakePropagation"] = cascade
+		mapAt(ns, "status")["conditions"] = []any{object{"type": "NamespaceFinalizersRemaining", "status": "True",
+			"message": "Some content in the namespace has finalizers remaining"}}
 		c.put("namespaces", ns)
 	}
 }

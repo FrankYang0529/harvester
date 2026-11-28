@@ -88,6 +88,8 @@ func (f *fixture) script(t *testing.T, commands string) (string, error) {
 	t.Helper()
 	path, err := filepath.Abs(filepath.Join("..", "..", "..", "..", "..", "package", "upgrade", "upgrade_manifests.sh"))
 	require.NoError(t, err)
+	allowedCRDs, err := filepath.Abs(filepath.Join("..", "..", "..", "..", "..", "hack", "rancher-free", "allowed-crds.txt"))
+	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "bash", "-e", "-c", `source "$1"; UPGRADE_TMP_DIR=$2; cd "$2"; `+commands, "harness", path, f.tmp)
@@ -95,6 +97,7 @@ func (f *fixture) script(t *testing.T, commands string) (string, error) {
 		"PATH="+f.bin+":"+os.Getenv("PATH"),
 		stateEnv+"="+f.dir,
 		"HARVESTER_UPGRADE_NAME="+upgradeName,
+		"RANCHER_FREE_ALLOWED_CRDS="+allowedCRDs,
 		"TMPDIR="+f.tmp,
 	)
 	out, err := cmd.CombinedOutput()
@@ -350,6 +353,15 @@ func rancherCluster(t *testing.T) *fixture {
 	f.add("deployments", "apps/v1", "Deployment", "cattle-system", "system-upgrade-controller", object{
 		"metadata": object{"generation": float64(1)}, "renderedValues": object{}, "status": object{"availableReplicas": float64(1)}})
 	f.capiState()
+	// The rancher release owns the Deployment and Rancher's PriorityClass.
+	f.add("priorityclasses.scheduling.k8s.io", "scheduling.k8s.io/v1", "PriorityClass", "", "rancher-critical", object{
+		"metadata": object{"labels": labels("app.kubernetes.io/managed-by", "Helm")}, "value": float64(1000000000), "description": "Rancher critical"})
+	f.add("serviceaccounts", "v1", "ServiceAccount", "cattle-system", "rancher", object{})
+	f.add(helmReleases, "helm/v3", "Release", "cattle-system", "rancher", object{"resources": []any{
+		object{"resource": "deployments", "namespace": "cattle-system", "name": "rancher"},
+		object{"resource": "serviceaccounts", "namespace": "cattle-system", "name": "rancher"},
+		object{"resource": "priorityclasses.scheduling.k8s.io", "name": "rancher-critical"}}})
+	f.add("secrets", "v1", "Secret", "cattle-tokens", "token-x7k2p", object{})
 	return f
 }
 
@@ -985,7 +997,18 @@ func TestMainOrdersTheMigration(t *testing.T) {
 		if c.Verb == "delete" {
 			assert.NotContains(t, []string{managedCharts, fleetBundles, fleetClusters, "nodes"}, c.Resource, "%s %s/%s", c.Verb, c.Namespace, c.Name)
 		}
+		// Only Rancher's and CAPI's Namespaces go, and only CRDs that allowed-crds.txt does not keep.
+		if c.Verb == "delete" && c.Resource == "namespaces" {
+			assert.Contains(t, []string{"cattle-capi-system", "cattle-turtles-system", "local", "cattle-global-data", "cattle-global-nt",
+				"cattle-ui-plugin-system", "cattle-provisioning-capi-system", "cattle-tokens", "cattle-local-user-passwords",
+				"cattle-impersonation-system"}, c.Name)
+		}
+		if c.Verb == "delete" && c.Resource == "customresourcedefinitions" {
+			assert.NotContains(t, []string{"users.management.cattle.io", "clusters.management.cattle.io", managedCharts, fleetBundles,
+				fleetClusters, plans, helmCharts}, c.Name)
+		}
 	}
+	assert.False(t, f.exists(helmReleases, "cattle-system", "rancher"), "the rancher release is gone at the end")
 	// The provisioning Cluster goes only once fleet manages fleet-local/local without it, and
 	// Rancher, whose handler would uninstall the harvester release with it, has stopped.
 	provisioning := index(changes, func(c mutation) bool { return c.Verb == "delete" && c.Resource == "clusters.provisioning.cattle.io" })
@@ -1103,7 +1126,9 @@ func TestMainRerunsAfterRancherStopped(t *testing.T) {
 			assert.Equal(t, "0", string(c.Body), "Rancher is never scaled up again")
 		}
 	}
-	assert.Equal(t, float64(0), mapAt(f.object(t, "deployments", "cattle-system", "rancher"), "spec")["replicas"])
+	if rancher, ok := f.get("deployments", "cattle-system", "rancher"); ok {
+		assert.Equal(t, float64(0), mapAt(rancher, "spec")["replicas"])
+	}
 	assert.Equal(t, clean.essentials(t), f.essentials(t))
 }
 
@@ -1637,6 +1662,128 @@ func TestRemoveCAPIWithoutRancher(t *testing.T) {
 	f := harvesterCluster(t)
 
 	f.mustRun(t, repoValues+"migrate_rancher_remove_capi")
+
+	assert.Empty(t, f.changes(t))
+}
+
+// beforeRemoveRelease brings a Rancher cluster to the state that the migration leaves before it removes the rancher release.
+func beforeRemoveRelease(t *testing.T, f *fixture) {
+	t.Helper()
+	beforeRemoveCAPI(t, f)
+	f.mustRun(t, repoValues+"migrate_rancher_remove_capi")
+}
+
+func TestRemoveReleaseRemovesWhatRancherLeft(t *testing.T) {
+	f := rancherCluster(t)
+	beforeRemoveRelease(t, f)
+	start := len(f.changes(t))
+
+	out := f.mustRun(t, repoValues+"migrate_rancher_remove_release")
+
+	for _, gone := range []struct{ resource, namespace, name string }{
+		{helmReleases, "cattle-system", "rancher"},
+		{"deployments", "cattle-system", "rancher"},
+		{"serviceaccounts", "cattle-system", "rancher"},
+		{"priorityclasses.scheduling.k8s.io", "", "rancher-critical"},
+	} {
+		assert.False(t, f.exists(gone.resource, gone.namespace, gone.name), "%s %s/%s remains", gone.resource, gone.namespace, gone.name)
+	}
+	for _, crd := range []string{"rkecontrolplanes.rke.cattle.io", "etcdsnapshots.rke.cattle.io", "clusters.provisioning.cattle.io",
+		"clusterregistrationtokens.management.cattle.io", "tokens.management.cattle.io", "apps.catalog.cattle.io",
+		"navlinks.ui.cattle.io", "clusterauthtokens.cluster.cattle.io"} {
+		assert.False(t, f.exists("customresourcedefinitions", "", crd), "CRD %s remains", crd)
+	}
+	for _, crd := range []string{"users.management.cattle.io", "clusters.management.cattle.io", managedCharts, fleetBundles,
+		fleetClusters, plans, helmCharts, "etcdsnapshotfiles.k3s.cattle.io", "virtualmachineinstances.kubevirt.io"} {
+		assert.True(t, f.exists("customresourcedefinitions", "", crd), "CRD %s is gone", crd)
+	}
+	for _, ns := range []string{"local", "cattle-global-data", "cattle-global-nt", "cattle-ui-plugin-system",
+		"cattle-provisioning-capi-system", "cattle-tokens", "cattle-local-user-passwords", "cattle-impersonation-system"} {
+		assert.False(t, f.exists("namespaces", "", ns), "Namespace %s remains", ns)
+	}
+	for _, ns := range []string{"cattle-system", "fleet-local", "cattle-fleet-system", "cattle-fleet-local-system", "harvester-system"} {
+		assert.True(t, f.exists("namespaces", "", ns), "Namespace %s is gone", ns)
+	}
+	// What Harvester runs on stays: SUC, fleet, the ManagedCharts, the credential and the UI's certificate.
+	assert.True(t, f.exists("deployments", "cattle-system", "system-upgrade-controller"))
+	assert.True(t, f.exists(managedCharts, "fleet-local", "harvester"))
+	assert.True(t, f.exists(fleetBundles, "fleet-local", "mcc-harvester"))
+	assert.True(t, f.exists("secrets", "harvester-system", "harvester-admin"))
+	assert.True(t, f.exists("secrets", "cattle-system", "tls-harvester-ingress-ca"))
+	assert.True(t, f.exists("clusters.management.cattle.io", "", "local"))
+	assert.NotContains(t, strings.Join(f.nodeActions(t), "\n"), "helm ran the hooks")
+	assert.Contains(t, out, "the rancher release, Rancher's CRDs and its Namespaces are removed")
+	for _, c := range f.changesSince(t, start) {
+		if c.Tool == "helm" {
+			assert.Contains(t, c.Args, "--no-hooks")
+		}
+		assert.NotContains(t, []string{managedCharts, fleetBundles, fleetClusters}, c.Resource)
+	}
+
+	before := len(f.changes(t))
+	f.mustRun(t, repoValues+"migrate_rancher_remove_release")
+	assert.Empty(t, f.changesSince(t, before), "a rerun finds everything removed")
+}
+
+func TestRemoveReleaseKeepsRancherCriticalForItsPods(t *testing.T) {
+	f := rancherCluster(t)
+	beforeRemoveRelease(t, f)
+	f.add("pods", "v1", "Pod", "cattle-fleet-local-system", "fleet-agent-1", object{"spec": object{"priorityClassName": "rancher-critical"}})
+
+	out := f.mustRun(t, repoValues+"migrate_rancher_remove_release")
+
+	assert.False(t, f.exists(helmReleases, "cattle-system", "rancher"))
+	pc := f.object(t, "priorityclasses.scheduling.k8s.io", "", "rancher-critical")
+	assert.Equal(t, float64(1000000000), pc["value"])
+	assert.NotContains(t, mapAt(pc, "metadata"), "labels", "it no longer belongs to the release")
+	assert.Contains(t, out, "kept PriorityClass rancher-critical for cattle-fleet-local-system/fleet-agent-1")
+}
+
+func TestRemoveReleaseOnAnImportedCluster(t *testing.T) {
+	f := rancherCluster(t)
+	f.add("deployments", "apps/v1", "Deployment", "cattle-system", "cattle-cluster-agent", object{})
+	beforeRemoveRelease(t, f)
+
+	f.mustRun(t, repoValues+"migrate_rancher_remove_release")
+
+	// CAPI, CAPR and provisioning go, and what agent-mode Rancher uses stays.
+	for _, crd := range []string{"rkecontrolplanes.rke.cattle.io", "clusters.provisioning.cattle.io"} {
+		assert.False(t, f.exists("customresourcedefinitions", "", crd), "CRD %s remains", crd)
+	}
+	for _, crd := range []string{"tokens.management.cattle.io", "apps.catalog.cattle.io", "navlinks.ui.cattle.io", "clusterauthtokens.cluster.cattle.io"} {
+		assert.True(t, f.exists("customresourcedefinitions", "", crd), "CRD %s is gone", crd)
+	}
+	assert.True(t, f.exists("namespaces", "", "cattle-impersonation-system"))
+	assert.False(t, f.exists("namespaces", "", "cattle-global-data"))
+}
+
+func TestRemoveReleaseKeepsPasswordsUntilHarvesterHasTheCredential(t *testing.T) {
+	f := rancherCluster(t)
+	beforeRemoveRelease(t, f)
+	f.remove("secrets", "harvester-system", "harvester-admin")
+
+	out := f.mustRun(t, repoValues+"migrate_rancher_remove_release")
+
+	assert.True(t, f.exists("namespaces", "", "cattle-local-user-passwords"))
+	assert.True(t, f.exists("secrets", "cattle-local-user-passwords", "user-8m2kd"))
+	assert.Contains(t, out, "harvester-admin holds no admin password, so cattle-local-user-passwords stays")
+}
+
+func TestRemoveReleaseFailsOnAStuckNamespace(t *testing.T) {
+	f := rancherCluster(t)
+	beforeRemoveRelease(t, f)
+	f.add("configmaps", "v1", "ConfigMap", "cattle-global-data", "kept", object{"metadata": object{"finalizers": []any{"example.com/keep"}}})
+
+	out, err := f.script(t, repoValues+"MIGRATION_POLL_SECONDS=100; migrate_rancher_remove_release")
+
+	require.Error(t, err)
+	assert.Contains(t, out, "Namespace cattle-global-data is stuck: Some content in the namespace has finalizers remaining")
+}
+
+func TestRemoveReleaseWithoutRancher(t *testing.T) {
+	f := harvesterCluster(t)
+
+	f.mustRun(t, repoValues+"migrate_rancher_remove_release")
 
 	assert.Empty(t, f.changes(t))
 }

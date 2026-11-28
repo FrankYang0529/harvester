@@ -22,6 +22,8 @@ fi
 
 cp ../../bin/upgrade-helper .
 cp ../../bin/harvester-installer .
+# The migration off the embedded Rancher keeps these CRDs, as hack/rancher-free/invariants.sh does.
+cp ../../hack/rancher-free/allowed-crds.txt .
 
 BUILD_ARGS="--build-arg ARCH=${ARCH}"
 
