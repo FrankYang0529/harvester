@@ -220,8 +220,7 @@ func TestHarvesterTokenRendering(t *testing.T) {
 	for _, testCase := range testCases {
 		// Renders the config into YAML manifest, then decode the YAML manifest and verify the content
 		conf := HarvesterConfig{
-			Token:          testCase.token,
-			RancherVersion: "v0.0.0-fake", // Necessary to prevent rendering failed
+			Token: testCase.token,
 		}
 		content, err := renderRancherdConfig(&conf)
 		assert.Nil(t, err)
@@ -245,35 +244,92 @@ func TestRancherdConfigRendering(t *testing.T) {
 		PrimeBuild = oldPrimeBuild
 	})
 
+	const (
+		serverURL = "https://10.0.0.10:443"
+		fullToken = "K10" + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" + "::server:token1"
+	)
+
+	// want is the whole config that rancherd reads: no Rancher version, values or installer image.
+	want := func(server, token, registry string) map[string]interface{} {
+		extraConfig := map[string]interface{}{
+			"disable": []interface{}{
+				"rke2-snapshot-controller",
+				"rke2-snapshot-controller-crd",
+				"rke2-snapshot-validation-webhook",
+			},
+		}
+		conf := map[string]interface{}{
+			"role":              "cluster-init",
+			"nodeName":          "node1",
+			"token":             token,
+			"kubernetesVersion": "v1.2.3+rke2r1",
+			"labels":            []interface{}{"harvesterhci.io/managed=true"},
+			"extraConfig":       extraConfig,
+		}
+		if server != "" {
+			conf["role"] = "agent"
+			conf["server"] = server
+		}
+		if registry != "" {
+			conf["systemDefaultRegistry"] = registry
+			conf["runtimeInstallerImage"] = registry + "/rancher/system-agent-installer-rke2:v1.2.3-rke2r1"
+			extraConfig["system-default-registry"] = registry
+		}
+		return conf
+	}
+
 	testCases := []struct {
-		name                    string
-		primeBuild              string
-		systemDefaultRegistry   string
-		expectRegistryOverrides bool
+		name                  string
+		primeBuild            string
+		systemDefaultRegistry string
+		serverURL             string
+		token                 string
+		expectedRegistry      string
 	}{
 		{
-			name: "community build without registry",
+			name:  "create, community build without registry",
+			token: "token1",
 		},
 		{
-			name:                    "community build ignores leftover registry",
-			systemDefaultRegistry:   "prime.invalid/containers",
-			expectRegistryOverrides: false,
+			name:      "join with a full token, community build",
+			serverURL: serverURL,
+			token:     fullToken,
 		},
 		{
-			name:                    "false is a community build",
-			primeBuild:              "false",
-			systemDefaultRegistry:   "prime.invalid/containers",
-			expectRegistryOverrides: false,
+			name:      "join with a bare token, community build",
+			serverURL: serverURL,
+			token:     "token1",
 		},
 		{
-			name:                    "prime build uses configured registry",
-			primeBuild:              "true",
-			systemDefaultRegistry:   "prime.invalid/containers",
-			expectRegistryOverrides: true,
+			name:                  "community build ignores leftover registry",
+			systemDefaultRegistry: "prime.invalid/containers",
+			token:                 "token1",
 		},
 		{
-			name:       "prime build without registry uses unqualified installer image",
+			name:                  "false is a community build",
+			primeBuild:            "false",
+			systemDefaultRegistry: "prime.invalid/containers",
+			token:                 "token1",
+		},
+		{
+			name:                  "create, prime build uses configured registry",
+			primeBuild:            "true",
+			systemDefaultRegistry: "prime.invalid/containers",
+			token:                 "token1",
+			expectedRegistry:      "prime.invalid/containers",
+		},
+		{
+			name:                  "join, prime build uses configured registry",
+			primeBuild:            "true",
+			systemDefaultRegistry: "prime.invalid/containers",
+			serverURL:             serverURL,
+			token:                 fullToken,
+			expectedRegistry:      "prime.invalid/containers",
+		},
+		{
+			name:       "prime build without registry uses the default installer image",
 			primeBuild: "true",
+			token:      "token1",
 		},
 	}
 
@@ -281,8 +337,10 @@ func TestRancherdConfigRendering(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			PrimeBuild = testCase.primeBuild
 			conf := &HarvesterConfig{
+				ServerURL:             testCase.serverURL,
+				Token:                 testCase.token,
+				OS:                    OS{Hostname: "node1"},
 				RuntimeVersion:        "v1.2.3+rke2r1",
-				RancherVersion:        "v2.3.4",
 				SystemDefaultRegistry: testCase.systemDefaultRegistry,
 			}
 
@@ -291,34 +349,7 @@ func TestRancherdConfigRendering(t *testing.T) {
 
 			loadedConf := map[string]interface{}{}
 			require.NoError(t, yaml.Unmarshal([]byte(content), &loadedConf))
-
-			rancherValues, ok := loadedConf["rancherValues"].(map[string]interface{})
-			require.True(t, ok)
-			rancherImage, ok := rancherValues["image"].(map[string]interface{})
-			require.True(t, ok)
-			assert.Equal(t, "v2.3.4", rancherImage["tag"])
-
-			if !testCase.expectRegistryOverrides {
-				assert.NotContains(t, loadedConf, "systemDefaultRegistry")
-				assert.NotContains(t, loadedConf, "runtimeInstallerImage")
-				assert.NotContains(t, rancherValues, "systemDefaultRegistry")
-				assert.Equal(t, "rancher/system-agent-installer-rancher:v2.3.4", loadedConf["rancherInstallerImage"])
-
-				extraConfig, ok := loadedConf["extraConfig"].(map[string]interface{})
-				require.True(t, ok)
-				assert.NotContains(t, extraConfig, "system-default-registry")
-				return
-			}
-
-			assert.Equal(t, "prime.invalid/containers", loadedConf["systemDefaultRegistry"])
-			assert.Equal(t, "prime.invalid/containers/rancher/system-agent-installer-rke2:v1.2.3-rke2r1", loadedConf["runtimeInstallerImage"])
-			assert.Equal(t, "prime.invalid/containers/rancher/system-agent-installer-rancher:v2.3.4", loadedConf["rancherInstallerImage"])
-
-			extraConfig, ok := loadedConf["extraConfig"].(map[string]interface{})
-			require.True(t, ok)
-			assert.Equal(t, "prime.invalid/containers", extraConfig["system-default-registry"])
-
-			assert.Equal(t, "prime.invalid/containers", rancherValues["systemDefaultRegistry"])
+			assert.Equal(t, want(testCase.serverURL, testCase.token, testCase.expectedRegistry), loadedConf)
 		})
 	}
 }
@@ -1256,7 +1287,6 @@ kubeovnoperatorchartversion: 1.14.10-dev.1
 	assert.Contains(config.OS.Modules, "kvm")
 	assert.Contains(config.OS.Modules, "vhost_net")
 	assert.Empty(config.OS.DNSNameservers)
-	assert.Equal(config.RancherVersion, "v2.13.0")
 	assert.Equal(config.SystemSettings["ntp-servers"], "{\"ntpServers\":[\"0.suse.pool.ntp.org\"]}")
 }
 

@@ -27,7 +27,7 @@ mkdir -p ${ARTIFACTS_DIR}
 
 source ${SCRIPTS_DIR}/version
 source ${SCRIPTS_DIR}/version-rke2
-source ${SCRIPTS_DIR}/version-rancher
+source ${SCRIPTS_DIR}/version-system-charts
 source ${SCRIPTS_DIR}/lib/iso
 source ${SCRIPTS_DIR}/lib/image
 
@@ -74,7 +74,8 @@ harvesterChart: ${HARVESTER_CHART_VERSION}
 os: ${PRETTY_NAME}
 osImage: ${BASE_OS_IMAGE}
 kubernetes: ${RKE2_VERSION}
-rancher: ${RANCHER_VERSION}
+fleetChart: ${FLEET_CHART_VERSION}
+systemUpgradeControllerChart: ${SYSTEM_UPGRADE_CONTROLLER_CHART_VERSION}
 monitoringChart: ${MONITORING_VERSION}
 loggingChart: ${LOGGING_VERSION}
 loggingChartHarvesterEventRouter: ${HARVESTER_EVENTROUTER_IMAGE_REPOSITORY}:${HARVESTER_EVENTROUTER_IMAGE_TAG}
@@ -88,24 +89,20 @@ EOF
 # Collect all the previous versions' image lists
 ${SCRIPTS_DIR}/archive-images-lists.sh "${TOP_DIR}/../harvester/package/upgrade-matrix.yaml" "${IMAGES_LISTS_DIR}" "${RANCHERD_IMAGES_DIR}" "${BUNDLE_DIR}/harvester/images-lists-archive" "${ARCH}"
 
-# Merge the Rancher dependency versions resolved by the collect-rancher-deps build stage
-# (see Dockerfile) into harvester-release.yaml.
-merge_rancher_deps()
-{
-  local release_file=$1
-  local deps_file="${TOP_DIR}/dist/rancher-deps.yaml"
-
-  if [ ! -s "${deps_file}" ]; then
-    echo "Missing Rancher dependencies fragment: ${deps_file}"
-    exit 1
-  fi
-  yq eval-all '. as $item ireduce ({}; . * $item)' "${release_file}" "${deps_file}" -i
-}
-
-merge_rancher_deps harvester-release.yaml
-
 echo "The harvester-release info is"
 cat ./harvester-release.yaml
+
+# RANCHERD_BINARY replaces the rancherd that the base OS image ships in /usr/bin with a local build.
+RANCHERD_OVERRIDE="${PACKAGE_HARVESTER_OS_DIR}/files/usr/bin/rancherd"
+rm -f "${RANCHERD_OVERRIDE}"
+if [ -n "${RANCHERD_BINARY:-}" ]; then
+  if [ ! -f "${RANCHERD_BINARY}" ]; then
+    echo "RANCHERD_BINARY is set to ${RANCHERD_BINARY}, which is not a file" >&2
+    exit 1
+  fi
+  install -m 0755 "${RANCHERD_BINARY}" "${RANCHERD_OVERRIDE}"
+  echo "Overriding /usr/bin/rancherd with ${RANCHERD_BINARY}, sha256 $(sha256sum "${RANCHERD_OVERRIDE}" | cut -d' ' -f1)"
+fi
 
 docker build --pull \
 	--build-arg BASE_OS_IMAGE="${BASE_OS_IMAGE}" \

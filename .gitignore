@@ -20,4 +20,5 @@ scripts/.version_env
 .vagrant
 /package/harvester-os/iso/boot/grub2/harvester.cfg
 /package/harvester-os/harvester-release.yaml
+/package/harvester-os/files/usr/bin/rancherd
 /.backup

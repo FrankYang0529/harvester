@@ -1262,6 +1262,10 @@ func addServerURLPanel(c *Console) error {
 			if err != nil {
 				return c.setContentByName(validatorPanel, err.Error())
 			}
+			pingServerURL, err := getSupervisorPingURL(fmtServerURL)
+			if err != nil {
+				return c.setContentByName(validatorPanel, err.Error())
+			}
 			c.CloseElement(validatorPanel)
 
 			// focus on task panel to prevent input
@@ -1269,7 +1273,6 @@ func addServerURLPanel(c *Console) error {
 				return err
 			}
 
-			pingServerURL := fmtServerURL + "/ping"
 			spinner := NewSpinner(c.Gui, spinnerPanel, fmt.Sprintf("Checking %q...", pingServerURL))
 			spinner.Start()
 			go func(g *gocui.Gui) {
@@ -1550,6 +1553,8 @@ func addTokenPanel(c *Console) error {
 		c.CloseElement(notePanel)
 		return tokenV.Close()
 	}
+	// acceptedBareToken is the bare token that the user confirmed with a second Enter.
+	acceptedBareToken := ""
 	tokenV.KeyBindings = map[gocui.Key]func(*gocui.Gui, *gocui.View) error{
 		gocui.KeyEnter: func(g *gocui.Gui, _ *gocui.View) error {
 			token, err := tokenV.GetData()
@@ -1561,6 +1566,11 @@ func addTokenPanel(c *Console) error {
 			}
 			if err := checkToken(token); err != nil {
 				return c.setContentByName(validatorPanel, err.Error())
+			}
+			if c.config.Install.Mode == config.ModeJoin && !hasCAHash(token) && token != acceptedBareToken {
+				acceptedBareToken = token
+				return c.setContentByName(validatorPanel, bareTokenWarning+
+					" Press Enter again to join with it, or input the full token.")
 			}
 			c.config.Token = token
 			if err := closeThisPage(); err != nil {
@@ -3016,6 +3026,10 @@ func addInstallPanel(c *Console) error {
 					return
 				}
 				c.config.ServerURL = formatted
+			}
+			if c.config.Automatic && c.config.Install.Mode == config.ModeJoin && !hasCAHash(c.config.Token) {
+				logrus.Warn(bareTokenWarning)
+				printToPanel(c.Gui, bareTokenWarning, installPanel)
 			}
 
 			if !alreadyInstalled {

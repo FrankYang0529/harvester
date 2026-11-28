@@ -526,7 +526,8 @@ func getHarvesterStatus() string {
 		return wrapColor(statusNotReady, colorYellow)
 	}
 
-	harvesterAPIReady := isAPIReady(current.managementURL, "/v1/harvester/cluster/local")
+	// ui-info is one of the few paths Harvester serves without a login.
+	harvesterAPIReady := isAPIReady(current.managementURL, "/v1/harvester/ui-info")
 	if harvesterAPIReady {
 		return wrapColor(statusReady, colorGreen)
 	}

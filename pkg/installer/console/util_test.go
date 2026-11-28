@@ -178,6 +178,29 @@ func TestGetFormattedServerURL(t *testing.T) {
 	}
 }
 
+func TestGetSupervisorPingURL(t *testing.T) {
+	testCases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "ip", input: "1.2.3.4", want: "https://1.2.3.4:9345/ping"},
+		{name: "ip with scheme and port", input: "https://1.2.3.4:443", want: "https://1.2.3.4:9345/ping"},
+		{name: "domain name", input: "example.org", want: "https://example.org:9345/ping"},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			serverURL, err := getFormattedServerURL(testCase.input)
+			require.NoError(t, err)
+			assert.Regexp(t, ":443$", serverURL, "serverurl keeps port 443 for harv-update-rke2-server-url")
+
+			got, err := getSupervisorPingURL(serverURL)
+			require.NoError(t, err)
+			assert.Equal(t, testCase.want, got)
+		})
+	}
+}
+
 func TestF(t *testing.T) {
 	ifaces, _ := net.Interfaces()
 	for _, i := range ifaces {

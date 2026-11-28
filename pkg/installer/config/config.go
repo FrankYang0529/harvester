@@ -360,7 +360,6 @@ type HarvesterConfig struct {
 	OS                          `json:"os,omitempty"`
 	Install                     `json:"install,omitempty"`
 	RuntimeVersion              string            `json:"runtimeVersion,omitempty"`
-	RancherVersion              string            `json:"rancherVersion,omitempty"`
 	SystemDefaultRegistry       string            `json:"systemDefaultRegistry,omitempty"`
 	HarvesterChartVersion       string            `json:"harvesterChartVersion,omitempty"`
 	MonitoringChartVersion      string            `json:"monitoringChartVersion,omitempty"`

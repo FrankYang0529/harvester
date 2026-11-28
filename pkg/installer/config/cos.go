@@ -52,7 +52,6 @@ const (
 var (
 	// Following variables are replaced by ldflags
 	RKE2Version                   = ""
-	RancherVersion                = ""
 	PrimeBuild                    = ""
 	SystemDefaultRegistry         = ""
 	HarvesterChartVersion         = ""
@@ -320,9 +319,6 @@ func overwriteRootfsStage(config *HarvesterConfig, stage *yipSchema.Stage) error
 func setConfigDefaultValues(config *HarvesterConfig) {
 	if config.RuntimeVersion == "" {
 		config.RuntimeVersion = RKE2Version
-	}
-	if config.RancherVersion == "" {
-		config.RancherVersion = RancherVersion
 	}
 	if PrimeBuild == "true" && config.SystemDefaultRegistry == "" {
 		config.SystemDefaultRegistry = SystemDefaultRegistry
