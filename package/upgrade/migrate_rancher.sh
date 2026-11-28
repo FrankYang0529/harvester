@@ -641,8 +641,10 @@ migrate_rancher_stop_rancher() {
   wait_for 600 "the Rancher pods to stop" rancher_pods_gone
   kubectl delete apiservices v1.ext.cattle.io --ignore-not-found
   kubectl delete services imperative-api-extension -n cattle-system --ignore-not-found
+  # Only an aggregated APIService has a service. The others are the Local ones that kube-apiserver
+  # registers for each CRD group, such as v1.helm.cattle.io, and they stay.
   apiservices=$(kube_list apiservices) || exit 1
-  left=$(jq -r '[.[] | select(.metadata.name | endswith(".cattle.io")) | .metadata.name] | join(" ")' <<<"$apiservices")
+  left=$(jq -r '[.[] | select((.metadata.name | endswith(".cattle.io")) and .spec.service != null) | .metadata.name] | join(" ")' <<<"$apiservices")
   [ -z "$left" ] || migration_fail "Rancher's APIServices remain: $left"
 
   # Once Service rancher is gone, the cattle-cluster-agent of an external Rancher serves that

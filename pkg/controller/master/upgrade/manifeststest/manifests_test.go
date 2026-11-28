@@ -283,7 +283,8 @@ func rancherCluster(t *testing.T) *fixture {
 	f.add("secrets", "v1", "Secret", "cattle-system", "tls-rancher-internal", object{"type": "kubernetes.io/tls"})
 	f.add("clusters.management.cattle.io", "management.cattle.io/v3", "Cluster", "", "local", object{"status": object{"provider": "rke2"}})
 	f.add("ingresses", "networking.k8s.io/v1", "Ingress", "cattle-system", "rancher-expose", object{"spec": object{"ingressClassName": "traefik"}})
-	f.add("apiservices", "apiregistration.k8s.io/v1", "APIService", "", "v1.ext.cattle.io", object{})
+	f.add("apiservices", "apiregistration.k8s.io/v1", "APIService", "", "v1.ext.cattle.io", object{
+		"spec": object{"group": "ext.cattle.io", "version": "v1", "service": object{"namespace": "cattle-system", "name": "imperative-api-extension"}}})
 	for _, s := range []string{"rancher", "rancher-internal", "imperative-api-extension"} {
 		f.add("services", "v1", "Service", "cattle-system", s, object{})
 	}

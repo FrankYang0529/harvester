@@ -374,6 +374,9 @@ func (c *fakeCluster) kubectlGet(k *kubectlArgs, typed, resource string, names [
 			namespace = ""
 		}
 		items := c.list(resource, namespace)
+		if resource == "apiservices" {
+			items = append(items, c.localAPIServices(items)...)
+		}
 		if items == nil {
 			items = []object{}
 		}
@@ -387,6 +390,28 @@ func (c *fakeCluster) kubectlGet(k *kubectlArgs, typed, resource string, names [
 		return "", fmt.Errorf("Error from server (NotFound): %s %q not found", resource, names[0])
 	}
 	return format(k.output, obj, resource)
+}
+
+// localAPIServices are the Local APIServices that kube-apiserver registers for the group of each
+// custom resource type, such as v1.helm.cattle.io. They have no service.
+func (c *fakeCluster) localAPIServices(stored []object) []object {
+	seen := map[string]bool{}
+	for _, s := range stored {
+		seen[str(mapAt(s, "metadata")["name"])] = true
+	}
+	types, _ := os.ReadDir(filepath.Join(c.dir, "types"))
+	var local []object
+	for _, t := range types {
+		_, group, ok := strings.Cut(t.Name(), ".")
+		if !ok || strings.HasSuffix(group, ".k8s.io") || seen["v1."+group] {
+			continue
+		}
+		seen["v1."+group] = true
+		local = append(local, object{"apiVersion": "apiregistration.k8s.io/v1", "kind": "APIService",
+			"metadata": object{"name": "v1." + group},
+			"spec":     object{"group": group, "version": "v1", "service": nil}})
+	}
+	return local
 }
 
 func format(output string, obj object, resource string) (string, error) {
