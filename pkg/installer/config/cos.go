@@ -60,6 +60,7 @@ var (
 	LoggingChartVersion           = ""
 	KubeovnOperatorChartVersion   = ""
 	FleetChartVersion             = ""
+	SUCChartVersion               = ""
 	originalNetworkConfigs        = make(map[string][]byte)
 	saveOriginalNetworkConfigOnce sync.Once
 )
@@ -343,6 +344,10 @@ func setConfigDefaultValues(config *HarvesterConfig) {
 
 	if config.FleetChartVersion == "" {
 		config.FleetChartVersion = FleetChartVersion
+	}
+
+	if config.SUCChartVersion == "" {
+		config.SUCChartVersion = SUCChartVersion
 	}
 
 	if config.Install.SkipLonghornDefaultDisk {

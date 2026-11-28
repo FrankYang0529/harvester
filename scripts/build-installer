@@ -28,6 +28,7 @@ echo "Rancher monitoring version: ${MONITORING_VERSION}"
 echo "Rancher logging version: ${LOGGING_VERSION}"
 echo "Kubeovn operator version: ${KUBEOVN_OPERATOR_CHART_VERSION}"
 echo "Fleet chart version: ${FLEET_CHART_VERSION}"
+echo "System upgrade controller chart version: ${SYSTEM_UPGRADE_CONTROLLER_CHART_VERSION}"
 echo "The ARCH is: ${ARCH}"
 
 mkdir -p bin
@@ -50,7 +51,8 @@ LINKFLAGS="-X github.com/harvester/harvester/pkg/installer/config.RKE2Version=$R
            -X github.com/harvester/harvester/pkg/installer/config.MonitoringChartVersion=$MONITORING_VERSION
            -X github.com/harvester/harvester/pkg/installer/config.LoggingChartVersion=$LOGGING_VERSION
            -X github.com/harvester/harvester/pkg/installer/config.KubeovnOperatorChartVersion=$KUBEOVN_OPERATOR_CHART_VERSION
-           -X github.com/harvester/harvester/pkg/installer/config.FleetChartVersion=$FLEET_CHART_VERSION"
+           -X github.com/harvester/harvester/pkg/installer/config.FleetChartVersion=$FLEET_CHART_VERSION
+           -X github.com/harvester/harvester/pkg/installer/config.SUCChartVersion=$SYSTEM_UPGRADE_CONTROLLER_CHART_VERSION"
 
 OTHER_COMPILERFLAGS=""
 OTHER_LINKFLAGS=""

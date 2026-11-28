@@ -37,3 +37,4 @@ helm package ${TOP_DIR}/deploy/charts/harvester-crd -d ${DIST_CHARTS_DIR}
 helm package ${TOP_DIR}/deploy/charts/harvester-managedchart-controller -d ${DIST_CHARTS_DIR}
 fetch_system_chart fleet-crd "${FLEET_CHART_VERSION}"
 fetch_system_chart fleet "${FLEET_CHART_VERSION}"
+fetch_system_chart system-upgrade-controller "${SYSTEM_UPGRADE_CONTROLLER_CHART_VERSION}"

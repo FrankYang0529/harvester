@@ -5,10 +5,11 @@ resources:
   kind: Namespace
   metadata:
     name: fleet-local
-# Harvester deploys fleet and the ManagedChart controller itself, in place of
-# the embedded Rancher. fleet-crd and fleet are the charts that Rancher v2.15.3
-# installs, and each HelmChart is named after Rancher's release, so an upgrade
-# can adopt the existing releases.
+# Harvester deploys fleet, the ManagedChart controller and the
+# system-upgrade-controller itself, in place of the embedded Rancher.
+# fleet-crd, fleet and system-upgrade-controller are the charts that Rancher
+# v2.15.3 installs, and each HelmChart is named after Rancher's release, so an
+# upgrade can adopt the existing releases.
 - apiVersion: helm.cattle.io/v1
   kind: HelmChart
   metadata:
@@ -70,3 +71,26 @@ resources:
     createNamespace: true
     failurePolicy: retry
     forceConflicts: true
+# Rancher's release name for the system-upgrade-controller in Harvester. The
+# chart's default values reference no PriorityClass; Rancher passed
+# rancher-critical, which no longer exists.
+- apiVersion: helm.cattle.io/v1
+  kind: HelmChart
+  metadata:
+    name: mcc-local-managed-system-upgrade-controller
+    namespace: kube-system
+    labels:
+      harvesterhci.io/managed-by: harvester
+  spec:
+    chart: system-upgrade-controller
+    version: {{ .SUCChartVersion }}
+    repo: http://harvester-cluster-repo.cattle-system.svc/charts
+    targetNamespace: cattle-system
+    failurePolicy: retry
+    forceConflicts: true
+{{- if .SystemDefaultRegistry }}
+    valuesContent: |-
+      global:
+        cattle:
+          systemDefaultRegistry: {{ .SystemDefaultRegistry }}
+{{- end }}

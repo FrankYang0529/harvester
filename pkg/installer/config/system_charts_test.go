@@ -42,14 +42,17 @@ func TestSystemChartsHelmCharts(t *testing.T) {
 	config := NewHarvesterConfig()
 	config.HarvesterChartVersion = "1.9.0"
 	config.FleetChartVersion = "110.0.3+up0.16.3"
+	config.SUCChartVersion = "110.0.0"
 
 	charts := renderSystemCharts(t, config)
 
-	require.Len(t, charts, 3)
+	require.Len(t, charts, 4)
 	want := map[string]struct{ chart, version, namespace string }{
 		"fleet-crd":                         {"fleet-crd", "110.0.3+up0.16.3", "cattle-fleet-system"},
 		"fleet":                             {"fleet", "110.0.3+up0.16.3", "cattle-fleet-system"},
 		"harvester-managedchart-controller": {"harvester-managedchart-controller", "1.9.0", "harvester-system"},
+		// Rancher's release name for the system-upgrade-controller in Harvester
+		"mcc-local-managed-system-upgrade-controller": {"system-upgrade-controller", "110.0.0", "cattle-system"},
 	}
 	for name, w := range want {
 		spec := charts[name]
@@ -69,6 +72,7 @@ func TestSystemChartsHelmCharts(t *testing.T) {
 		"gitops":    map[string]interface{}{"enabled": false},
 		"helmops":   map[string]interface{}{"enabled": false},
 	}, values)
+	assert.NotContains(t, charts["mcc-local-managed-system-upgrade-controller"], "valuesContent")
 }
 
 func TestSystemChartsSystemDefaultRegistry(t *testing.T) {
@@ -77,9 +81,11 @@ func TestSystemChartsSystemDefaultRegistry(t *testing.T) {
 
 	charts := renderSystemCharts(t, config)
 
-	var values map[string]interface{}
-	require.NoError(t, yaml.Unmarshal([]byte(charts["fleet"]["valuesContent"].(string)), &values))
-	assert.Equal(t, map[string]interface{}{
-		"cattle": map[string]interface{}{"systemDefaultRegistry": "registry.example.com"},
-	}, values["global"])
+	for _, name := range []string{"fleet", "mcc-local-managed-system-upgrade-controller"} {
+		var values map[string]interface{}
+		require.NoError(t, yaml.Unmarshal([]byte(charts[name]["valuesContent"].(string)), &values), name)
+		assert.Equal(t, map[string]interface{}{
+			"cattle": map[string]interface{}{"systemDefaultRegistry": "registry.example.com"},
+		}, values["global"], name)
+	}
 }
