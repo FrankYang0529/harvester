@@ -548,32 +548,26 @@ wait_for_fleet_bundles()
   echo "finish wait fleet bundles"
 }
 
-# detect harvester vip from service first, then configmap, skip potential error
+# detect_harvester_vip sets HARVESTER_VIP, or leaves it empty when no source has the VIP.
 detect_harvester_vip()
 {
-  local EXIT_CODE=0
-  #escape the 'return on error'
-
-  local VIP=$(kubectl get service -n kube-system ingress-expose -o "jsonpath={.spec.loadBalancerIP}") || EXIT_CODE=$?
-  if test $EXIT_CODE = 0; then
-    HARVESTER_VIP=$VIP
-    return 0
-  else
-    echo "kubectl get service -n kube-system ingress-expose failed, will try get from configmap"
+  local vip="" services=""
+  # Harvester keeps the VIP in ConfigMap harvester-system/vip. Older layouts also had it on the
+  # Service ingress-expose or in kube-vip's ConfigMap, which v1.9 no longer has. Each read is a
+  # separate assignment, so a failed kubectl falls through to the next source.
+  vip=$(kubectl get configmap -n harvester-system vip -o "jsonpath={.data.ip}" 2>/dev/null) || vip=""
+  if [ -z "$vip" ]; then
+    echo "ConfigMap harvester-system/vip has no VIP, will try the Service ingress-expose"
+    vip=$(kubectl get service -n kube-system ingress-expose -o "jsonpath={.spec.loadBalancerIP}" 2>/dev/null) || vip=""
   fi
-
-  EXIT_CODE=0
-  local JSON_DATA=$(kubectl get configmap -n kube-system kubevip -o "jsonpath={.data['kubevip-services']}") || EXIT_CODE=$?
-  if test $EXIT_CODE = 0; then
-    VIP=$(echo $JSON_DATA | jq -r .services[0].vip) || EXIT_CODE=$?
-    if test $EXIT_CODE = 0; then
-      HARVESTER_VIP=$VIP
-    else
-      echo "jq parse kubevip configmap json text failed: $JSON_DATA"
+  if [ -z "$vip" ]; then
+    echo "Service kube-system/ingress-expose has no VIP, will try the ConfigMap kube-system/kubevip"
+    services=$(kubectl get configmap -n kube-system kubevip -o "jsonpath={.data['kubevip-services']}" 2>/dev/null) || services=""
+    if [ -n "$services" ]; then
+      vip=$(jq -r '.services[0].vip // ""' <<<"$services" 2>/dev/null) || vip=""
     fi
-  else
-    echo "kubectl get configmap -n kube-system kubevip failed"
   fi
+  HARVESTER_VIP=$vip
 }
 
 # formal release like v1.2.0

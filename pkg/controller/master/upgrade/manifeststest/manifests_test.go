@@ -196,8 +196,10 @@ func (f *fixture) types() {
 		"settings.longhorn.io", "kubevirts.kubevirt.io"} {
 		f.install(r)
 	}
-	f.add("services", "v1", "Service", "kube-system", "ingress-expose", object{"spec": object{"loadBalancerIP": vip}})
-	f.add("configmaps", "v1", "ConfigMap", "harvester-system", "vip", object{"data": object{"ip": vip}})
+	// v1.9 keeps the VIP only here: it has no Service kube-system/ingress-expose and no ConfigMap
+	// kube-system/kubevip.
+	f.add("configmaps", "v1", "ConfigMap", "harvester-system", "vip", object{"data": object{
+		"enabled": "true", "hwAddress": "52:54:00:0e:62:60", "ip": vip, "mode": "dhcp"}})
 	f.add(helmReleases, "helm/v3", "Release", "harvester-system", "harvester", object{"values": object{
 		"generalJob": object{"image": object{"repository": "registry.suse.com/bci/bci-base", "tag": "16.0"}},
 	}})
@@ -909,6 +911,33 @@ func TestCutOverFailsWhenTheCertificateDoesNotChainToTheCopiedCA(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, out, "answers 000 for /dashboard/")
 	assert.Contains(t, out, "gave up after 300s waiting for Harvester to serve the UI")
+}
+
+func TestDetectHarvesterVIP(t *testing.T) {
+	t.Run("from ConfigMap harvester-system/vip, as v1.9 has it", func(t *testing.T) {
+		f := rancherCluster(t)
+
+		out := f.mustRun(t, `detect_harvester_vip; echo "vip=$HARVESTER_VIP"`)
+
+		assert.Contains(t, out, "vip="+vip+"\n")
+	})
+	t.Run("from the Service ingress-expose of an older layout", func(t *testing.T) {
+		f := rancherCluster(t)
+		f.remove("configmaps", "harvester-system", "vip")
+		f.add("services", "v1", "Service", "kube-system", "ingress-expose", object{"spec": object{"loadBalancerIP": "10.0.0.50"}})
+
+		out := f.mustRun(t, `detect_harvester_vip; echo "vip=$HARVESTER_VIP"`)
+
+		assert.Contains(t, out, "vip=10.0.0.50\n")
+	})
+	t.Run("from no source", func(t *testing.T) {
+		f := rancherCluster(t)
+		f.remove("configmaps", "harvester-system", "vip")
+
+		out := f.mustRun(t, `detect_harvester_vip; echo "vip=$HARVESTER_VIP"`)
+
+		assert.Contains(t, out, "vip=\n")
+	})
 }
 
 func TestCutOverWithoutRancher(t *testing.T) {

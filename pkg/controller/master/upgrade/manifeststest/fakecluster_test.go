@@ -817,8 +817,8 @@ func (c *fakeCluster) curl(args []string) int {
 		}
 	}
 	code := "404"
-	service, _ := c.get("services", "kube-system", "ingress-expose")
-	vip := str(mapAt(service, "spec")["loadBalancerIP"])
+	vipConfig, _ := c.get("configmaps", "harvester-system", "vip")
+	vip := str(mapAt(vipConfig, "data")["ip"])
 	path, onVIP := strings.CutPrefix(url, "https://"+vip)
 	_, harvester := c.get("ingresses", "harvester-system", "harvester")
 	_, rancher := c.get("ingresses", "cattle-system", "rancher-expose")
