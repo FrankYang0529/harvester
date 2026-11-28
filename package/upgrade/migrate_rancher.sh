@@ -263,3 +263,166 @@ rke2=/opt/rke2/bin/rke2
   kubectl delete plans.upgrade.cattle.io "$MIGRATION_SNAPSHOT_PLAN" -n cattle-system --ignore-not-found
   migration_log "etcd snapshot $snapshot taken on $node"
 }
+
+# sha256 of stdin.
+digest_of() {
+  sha256sum | cut -d' ' -f1
+}
+
+# admin_material reads an admin credential Secret and prints, as canonical JSON, what
+# decides how admin logs in. Equal material means equal logins.
+admin_material() {
+  jq -cS '{hash: (.metadata.annotations["harvesterhci.io/password-hash"] // ""),
+    username: (.data.username // "" | @base64d), password: (.data.password // ""),
+    salt: (.data.salt // ""), mustChangePassword: (.data.mustChangePassword // "" | @base64d)}'
+}
+
+# rancher_admin_material prints the material of Rancher's admin User in the form of
+# admin_material, or nothing when Rancher has no admin User. Rancher keeps the hash in
+# cattle-local-user-passwords with the encodings that Harvester reads, so it copies unchanged. A User
+# from before Rancher kept passwords in Secrets holds a bcrypt hash itself.
+rancher_admin_material() {
+  local users user secret
+  users=$(kube_list users.management.cattle.io) || exit 1
+  user=$(jq -c 'map(select(.metadata.labels["authz.management.cattle.io/bootstrapping"] == "admin-user"))
+    + map(select(.username == "admin")) | .[0] // empty' <<<"$users")
+  [ -n "$user" ] || return 0
+  secret=$(kube_get secrets cattle-local-user-passwords "$(jq -r .metadata.name <<<"$user")") || exit 1
+  if [ -n "$secret" ]; then
+    jq -cS --argjson user "$user" '{hash: (.metadata.annotations["cattle.io/password-hash"] // ""), username: "admin",
+      password: (.data.password // ""), salt: (.data.salt // ""),
+      mustChangePassword: ($user.mustChangePassword // false | tostring)}' <<<"$secret"
+  else
+    jq -cS '{hash: "bcrypt", username: "admin", password: (.password // "" | @base64), salt: "",
+      mustChangePassword: (.mustChangePassword // false | tostring)}' <<<"$user"
+  fi
+}
+
+# copy_admin_credential writes harvester-admin from Rancher's admin password. It records the digest of
+# what it wrote, so it overwrites only its own copy: once admin changed the password in Harvester,
+# or rancherd reset-admin wrote it, the Secret is no longer the copy and stays as it is.
+copy_admin_credential() {
+  local desired digest secret current manifest
+  desired=$(rancher_admin_material) || exit 1
+  if [ -z "$desired" ]; then
+    migration_log "Rancher has no admin User, so Harvester creates its default admin credential"
+    return 0
+  fi
+  jq -e '.password != "" and (.hash == "bcrypt" or .hash == "pbkdf2sha3512" and .salt != "")' <<<"$desired" >/dev/null ||
+    migration_fail "Rancher keeps the admin password in a form that Harvester cannot read"
+  digest=$(digest_of <<<"$desired")
+
+  secret=$(kube_get secrets "$MIGRATION_NAMESPACE" harvester-admin) || exit 1
+  if [ -n "$secret" ]; then
+    current=$(admin_material <<<"$secret" | digest_of)
+    if [ "$current" = "$digest" ]; then
+      migration_log "the admin credential is Rancher's"
+      return 0
+    fi
+    if [ "$(jq -r '.metadata.annotations["harvesterhci.io/migrated-credential-digest"] // ""' <<<"$secret")" != "$current" ]; then
+      migration_log "the admin credential changed after the migration copied it, so it stays"
+      return 0
+    fi
+  fi
+
+  manifest=$(mktemp --suffix=.json)
+  jq -n --argjson m "$desired" --arg namespace "$MIGRATION_NAMESPACE" --arg digest "$digest" '{
+    apiVersion: "v1",
+    kind: "Secret",
+    type: "Opaque",
+    metadata: {name: "harvester-admin", namespace: $namespace, annotations: {
+      "harvesterhci.io/password-hash": $m.hash, "harvesterhci.io/migrated-credential-digest": $digest}},
+    data: ({username: ($m.username | @base64), password: $m.password, mustChangePassword: ($m.mustChangePassword | @base64)}
+      + (if $m.salt == "" then {} else {salt: $m.salt} end))
+  }' >"$manifest"
+  kube_put secrets "$manifest" || exit 1
+  rm -f "$manifest"
+  secret=$(kube_get secrets "$MIGRATION_NAMESPACE" harvester-admin) || exit 1
+  [ "$(admin_material <<<"$secret" | digest_of)" = "$digest" ] ||
+    migration_fail "$MIGRATION_NAMESPACE/harvester-admin differs from Rancher's admin password"
+  migration_log "copied Rancher's admin password to $MIGRATION_NAMESPACE/harvester-admin"
+}
+
+# copy_cluster_token writes harvester-cluster-token from the token that the cluster's servers share.
+copy_cluster_token() {
+  local state token secret manifest
+  state=$(kube_get secrets fleet-local local-rke-state) || exit 1
+  if [ -z "$state" ]; then
+    migration_log "no fleet-local/local-rke-state, so there is no cluster token to copy"
+    return 0
+  fi
+  token=$(jq -r '.data.serverToken // ""' <<<"$state")
+  [ -n "$token" ] || migration_fail "fleet-local/local-rke-state has no serverToken"
+
+  secret=$(kube_get secrets "$MIGRATION_NAMESPACE" harvester-cluster-token) || exit 1
+  if [ -n "$secret" ] && [ "$(jq -r '.data.token // ""' <<<"$secret")" = "$token" ]; then
+    migration_log "the cluster token is copied"
+    return 0
+  fi
+  manifest=$(mktemp --suffix=.json)
+  jq -n --arg namespace "$MIGRATION_NAMESPACE" --arg token "$token" '{
+    apiVersion: "v1", kind: "Secret", type: "Opaque",
+    metadata: {name: "harvester-cluster-token", namespace: $namespace},
+    data: {token: $token}
+  }' >"$manifest"
+  kube_put secrets "$manifest" || exit 1
+  rm -f "$manifest"
+  secret=$(kube_get secrets "$MIGRATION_NAMESPACE" harvester-cluster-token) || exit 1
+  [ "$(jq -r '.data.token // ""' <<<"$secret" | digest_of)" = "$(digest_of <<<"$token")" ] ||
+    migration_fail "$MIGRATION_NAMESPACE/harvester-cluster-token differs from the serverToken"
+  migration_log "copied the cluster token to $MIGRATION_NAMESPACE/harvester-cluster-token"
+}
+
+# copy_ingress_ca gives Harvester's ingress certificate the CA of Rancher's, which clients may
+# have pinned. Harvester signs its certificate with whatever CA this Secret holds.
+copy_ingress_ca() {
+  local source desired target manifest
+  source=$(kube_get secrets cattle-system tls-rancher-internal-ca) || exit 1
+  if [ -z "$source" ]; then
+    migration_log "no cattle-system/tls-rancher-internal-ca, so Harvester creates its own CA"
+    return 0
+  fi
+  desired=$(jq -cS '{"tls.crt": .data["tls.crt"], "tls.key": .data["tls.key"]}' <<<"$source")
+  jq -e '.["tls.crt"] and .["tls.key"]' <<<"$desired" >/dev/null ||
+    migration_fail "cattle-system/tls-rancher-internal-ca has no tls.crt or tls.key"
+
+  target=$(kube_get secrets cattle-system tls-harvester-ingress-ca) || exit 1
+  if [ -n "$target" ] && [ "$(jq -cS '{"tls.crt": .data["tls.crt"], "tls.key": .data["tls.key"]}' <<<"$target")" = "$desired" ]; then
+    migration_log "the ingress CA is Rancher's"
+    return 0
+  fi
+  manifest=$(mktemp --suffix=.json)
+  jq -n --argjson data "$desired" '{
+    apiVersion: "v1", kind: "Secret", type: "kubernetes.io/tls",
+    metadata: {name: "tls-harvester-ingress-ca", namespace: "cattle-system"},
+    data: $data
+  }' >"$manifest"
+  kube_put secrets "$manifest" || exit 1
+  rm -f "$manifest"
+  target=$(kube_get secrets cattle-system tls-harvester-ingress-ca) || exit 1
+  [ "$(jq -cS '{"tls.crt": .data["tls.crt"], "tls.key": .data["tls.key"]}' <<<"$target" | digest_of)" = "$(digest_of <<<"$desired")" ] ||
+    migration_fail "cattle-system/tls-harvester-ingress-ca differs from cattle-system/tls-rancher-internal-ca"
+  migration_log "copied Rancher's CA to cattle-system/tls-harvester-ingress-ca"
+}
+
+# The UI treats the local cluster as Harvester only when Rancher's management Cluster says so.
+ensure_local_cluster_provider() {
+  local cluster
+  cluster=$(kube_get clusters.management.cattle.io "" local) || exit 1
+  if [ -z "$cluster" ] ||
+    jq -e '.metadata.labels["provider.cattle.io"] == "harvester" or .status.provider == "harvester"' <<<"$cluster" >/dev/null; then
+    return 0
+  fi
+  kubectl patch clusters.management.cattle.io local --type merge -p '{"metadata":{"labels":{"provider.cattle.io":"harvester"}}}'
+  migration_log "labeled the management Cluster local with provider.cattle.io=harvester"
+}
+
+# Copy what lives only in Rancher's objects, before this release's Harvester starts.
+# Registry Secrets and additional-ca stay in cattle-system and fleet-local, which remain.
+migrate_rancher_copy_data() {
+  embedded_rancher_present || return 0
+  copy_admin_credential
+  copy_cluster_token
+  copy_ingress_ca
+  ensure_local_cluster_provider
+}

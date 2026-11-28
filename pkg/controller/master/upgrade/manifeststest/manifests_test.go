@@ -453,3 +453,148 @@ func TestPreflightWithoutRancher(t *testing.T) {
 	assert.Contains(t, out, "no embedded Rancher")
 	assert.Empty(t, f.changes(t))
 }
+
+func TestCopyDataCopiesWhatOnlyRancherHas(t *testing.T) {
+	f := rancherCluster(t)
+
+	f.mustRun(t, "migrate_rancher_copy_data")
+
+	admin := f.object(t, "secrets", "harvester-system", "harvester-admin")
+	assert.Equal(t, "Opaque", admin["type"])
+	assert.Equal(t, "pbkdf2sha3512", mapAt(mapAt(admin, "metadata"), "annotations")["harvesterhci.io/password-hash"])
+	assert.Equal(t, object{
+		"username":           b64("admin"),
+		"password":           b64("derived-key-of-the-admin-password"),
+		"salt":               b64("salt-of-the-admin-password"),
+		"mustChangePassword": b64("false"),
+	}, mapAt(admin, "data"))
+
+	token := f.object(t, "secrets", "harvester-system", "harvester-cluster-token")
+	assert.Equal(t, object{"token": b64("token1")}, mapAt(token, "data"))
+
+	ca := f.object(t, "secrets", "cattle-system", "tls-harvester-ingress-ca")
+	assert.Equal(t, "kubernetes.io/tls", ca["type"])
+	assert.Equal(t, mapAt(f.object(t, "secrets", "cattle-system", "tls-rancher-internal-ca"), "data"), mapAt(ca, "data"))
+
+	assert.Equal(t, "harvester", mapAt(mapAt(f.object(t, "clusters.management.cattle.io", "", "local"), "metadata"), "labels")["provider.cattle.io"])
+
+	// Every source stays.
+	for _, name := range []string{"fleet-local/local-rke-state", "cattle-local-user-passwords/user-8m2kd", "cattle-system/tls-rancher-internal-ca"} {
+		ns, n, _ := strings.Cut(name, "/")
+		assert.True(t, f.exists("secrets", ns, n), name)
+	}
+
+	// A second run finds everything copied.
+	before := len(f.changes(t))
+	f.mustRun(t, "migrate_rancher_copy_data")
+	assert.Empty(t, f.changesSince(t, before))
+}
+
+func TestCopyDataBcryptPasswords(t *testing.T) {
+	t.Run("in the password Secret", func(t *testing.T) {
+		f := rancherCluster(t)
+		s := f.object(t, "secrets", "cattle-local-user-passwords", "user-8m2kd")
+		mapAt(mapAt(s, "metadata"), "annotations")["cattle.io/password-hash"] = "bcrypt"
+		s["data"] = object{"password": b64("$2a$10$bcrypt-hash")}
+		f.put("secrets", s)
+
+		f.mustRun(t, "migrate_rancher_copy_data")
+
+		admin := f.object(t, "secrets", "harvester-system", "harvester-admin")
+		assert.Equal(t, "bcrypt", mapAt(mapAt(admin, "metadata"), "annotations")["harvesterhci.io/password-hash"])
+		assert.Equal(t, object{"username": b64("admin"), "password": b64("$2a$10$bcrypt-hash"), "mustChangePassword": b64("false")}, mapAt(admin, "data"))
+	})
+	t.Run("in a User from before password Secrets", func(t *testing.T) {
+		f := rancherCluster(t)
+		f.remove("secrets", "cattle-local-user-passwords", "user-8m2kd")
+		u := f.object(t, "users.management.cattle.io", "", "user-8m2kd")
+		u["password"] = "$2a$10$legacy-hash"
+		u["mustChangePassword"] = true
+		f.put("users.management.cattle.io", u)
+
+		f.mustRun(t, "migrate_rancher_copy_data")
+
+		admin := f.object(t, "secrets", "harvester-system", "harvester-admin")
+		assert.Equal(t, "bcrypt", mapAt(mapAt(admin, "metadata"), "annotations")["harvesterhci.io/password-hash"])
+		assert.Equal(t, object{"username": b64("admin"), "password": b64("$2a$10$legacy-hash"), "mustChangePassword": b64("true")}, mapAt(admin, "data"))
+	})
+}
+
+func TestCopyDataKeepsACredentialThatChangedAfterTheCopy(t *testing.T) {
+	f := rancherCluster(t)
+	f.mustRun(t, "migrate_rancher_copy_data")
+
+	// admin sets a new password in Harvester, and the Job reruns.
+	admin := f.object(t, "secrets", "harvester-system", "harvester-admin")
+	mapAt(admin, "data")["password"] = b64("new-derived-key")
+	mapAt(admin, "data")["salt"] = b64("new-salt")
+	f.put("secrets", admin)
+	before := len(f.changes(t))
+
+	out := f.mustRun(t, "migrate_rancher_copy_data")
+
+	assert.Contains(t, out, "changed after the migration copied it")
+	assert.Empty(t, f.changesSince(t, before))
+	assert.Equal(t, b64("new-derived-key"), mapAt(f.object(t, "secrets", "harvester-system", "harvester-admin"), "data")["password"])
+}
+
+func TestCopyDataFollowsAPasswordChangeInRancher(t *testing.T) {
+	f := rancherCluster(t)
+	f.mustRun(t, "migrate_rancher_copy_data")
+
+	// admin changes the password in Rancher's UI while the upgrade runs.
+	s := f.object(t, "secrets", "cattle-local-user-passwords", "user-8m2kd")
+	s["data"] = object{"password": b64("rancher-new-key"), "salt": b64("rancher-new-salt")}
+	f.put("secrets", s)
+
+	f.mustRun(t, "migrate_rancher_copy_data")
+
+	data := mapAt(f.object(t, "secrets", "harvester-system", "harvester-admin"), "data")
+	assert.Equal(t, b64("rancher-new-key"), data["password"])
+	assert.Equal(t, b64("rancher-new-salt"), data["salt"])
+}
+
+func TestCopyDataWithoutAnAdminUser(t *testing.T) {
+	f := rancherCluster(t)
+	f.remove("users.management.cattle.io", "", "user-8m2kd")
+
+	out := f.mustRun(t, "migrate_rancher_copy_data")
+
+	assert.Contains(t, out, "Rancher has no admin User")
+	assert.False(t, f.exists("secrets", "harvester-system", "harvester-admin"))
+	assert.True(t, f.exists("secrets", "harvester-system", "harvester-cluster-token"))
+}
+
+func TestCopyDataRejectsAPasswordWithoutSalt(t *testing.T) {
+	f := rancherCluster(t)
+	s := f.object(t, "secrets", "cattle-local-user-passwords", "user-8m2kd")
+	delete(mapAt(s, "data"), "salt")
+	f.put("secrets", s)
+
+	out, err := f.script(t, "migrate_rancher_copy_data")
+
+	require.Error(t, err)
+	assert.Contains(t, out, "a form that Harvester cannot read")
+	assert.Empty(t, f.changes(t))
+}
+
+func TestCopyDataLeavesAHarvesterProviderAlone(t *testing.T) {
+	f := rancherCluster(t)
+	c := f.object(t, "clusters.management.cattle.io", "", "local")
+	mapAt(c, "status")["provider"] = "harvester"
+	f.put("clusters.management.cattle.io", c)
+
+	f.mustRun(t, "migrate_rancher_copy_data")
+
+	for _, c := range f.changes(t) {
+		assert.NotEqual(t, "clusters.management.cattle.io", c.Resource)
+	}
+}
+
+func TestCopyDataWithoutRancher(t *testing.T) {
+	f := harvesterCluster(t)
+
+	f.mustRun(t, "migrate_rancher_copy_data")
+
+	assert.Empty(t, f.changes(t))
+}
