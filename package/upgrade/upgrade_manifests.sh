@@ -999,6 +999,8 @@ main() {
   # Every ManagedChart change is done while Rancher's managedchart controller still runs.
   migrate_rancher_cut_over_ui
   migrate_rancher_stop_rancher
+  # Harvester's HelmCharts take over only once Rancher is stopped.
+  migrate_rancher_adopt_charts
 }
 
 # Run only when executed, so that tests can source this file.

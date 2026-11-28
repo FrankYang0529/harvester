@@ -700,3 +700,206 @@ migrate_rancher_stop_rancher() {
     migration_fail "namespace updates still fail after rancher-webhook is gone"
   migration_log "the embedded Rancher, its APIService, rancher-webhook and every rancher-system-agent are stopped"
 }
+
+# line_value LINES KEY prints the value of KEY in sorted "key<TAB>value" lines.
+line_value() {
+  jq -rR --arg key "$2" 'split("\t") | select(.[0] == $key) | .[1]' <<<"$1"
+}
+
+SYSTEM_CHARTS_NAMESPACE=kube-system
+# The releases that Rancher installed and that Harvester's HelmCharts of the same name take over.
+ADOPTED_RELEASES="fleet-crd fleet mcc-local-managed-system-upgrade-controller"
+HELMCHART_TIMEOUT=${HELMCHART_TIMEOUT:-900}
+
+# system_helmcharts prints, as a JSON array, the HelmCharts that a fresh install of this release
+# applies from 13-system-charts.yaml. harvester-installer renders that same template.
+system_helmcharts() {
+  [ -n "$REPO_FLEET_CHART_VERSION" ] && [ -n "$REPO_SUC_CHART_VERSION" ] ||
+    migration_fail "the release file has no fleetChart or systemUpgradeControllerChart"
+  harvester-installer render-system-charts --harvester-chart-version "$REPO_HARVESTER_CHART_VERSION" \
+    --fleet-chart-version "$REPO_FLEET_CHART_VERSION" --suc-chart-version "$REPO_SUC_CHART_VERSION" \
+    --system-default-registry "$REPO_RANCHER_SYSTEM_DEFAULT_REGISTRY" |
+    yq -o=json -I=0 '[.resources[] | select(.kind == "HelmChart")]' -
+}
+
+# The spec fields of a HelmChart that the template sets. A field it leaves out must be unset.
+HELMCHART_FIELDS='{chart, version, repo, targetNamespace, createNamespace, failurePolicy, forceConflicts, valuesContent}'
+
+# apply_helmchart CHART creates the HelmChart in JSON, or merge-patches it when its spec differs.
+# A merge patch keeps the fields that the vendored helm-controller types do not know.
+apply_helmchart() {
+  local chart=$1 name current manifest
+  name=$(jq -r '.metadata.name' <<<"$chart")
+  current=$(kube_get helmcharts.helm.cattle.io "$SYSTEM_CHARTS_NAMESPACE" "$name") || exit 1
+  if [ -z "$current" ]; then
+    manifest=$(mktemp --suffix=.json)
+    printf '%s\n' "$chart" >"$manifest"
+    kubectl create -f "$manifest" >/dev/null
+    rm -f "$manifest"
+    migration_log "created HelmChart $SYSTEM_CHARTS_NAMESPACE/$name"
+    return 0
+  fi
+  if [ "$(jq -cS ".spec | $HELMCHART_FIELDS" <<<"$current")" = "$(jq -cS ".spec | $HELMCHART_FIELDS" <<<"$chart")" ] &&
+    jq -e --argjson want "$chart" '(.metadata.labels // {}) as $have
+      | $want.metadata.labels // {} | to_entries | all(.value == $have[.key])' <<<"$current" >/dev/null; then
+    return 0
+  fi
+  kubectl patch helmcharts.helm.cattle.io "$name" -n "$SYSTEM_CHARTS_NAMESPACE" --type merge \
+    -p "$(jq -c "{metadata: {labels: .metadata.labels}, spec: (.spec | $HELMCHART_FIELDS)}" <<<"$chart")" >/dev/null
+  migration_log "updated HelmChart $SYSTEM_CHARTS_NAMESPACE/$name"
+}
+
+# release_state NAMESPACE NAME prints "REVISION STATUS CHART-VERSION" of a helm release, or nothing.
+release_state() {
+  local out
+  out=$(helm status "$2" -n "$1" -o json 2>/dev/null) || return 0
+  jq -r '"\(.version) \(.info.status) \(.chart.metadata.version)"' <<<"$out"
+}
+
+# release_deployed NAMESPACE NAME VERSION AFTER succeeds when the release runs chart VERSION in a
+# deployed revision newer than AFTER.
+release_deployed() {
+  local revision status version
+  read -r revision status version <<<"$(release_state "$1" "$2")"
+  [ -n "$revision" ] && [ "$revision" -gt "$4" ] && [ "$status" = deployed ] && [ "$version" = "$3" ]
+}
+
+# wait_helmchart CHART AFTER waits until helm-controller deployed the HelmChart's release in a
+# revision newer than AFTER.
+wait_helmchart() {
+  local chart=$1 after=$2 name namespace version
+  name=$(jq -r '.metadata.name' <<<"$chart")
+  namespace=$(jq -r '.spec.targetNamespace' <<<"$chart")
+  version=$(jq -r '.spec.version' <<<"$chart")
+  wait_for "$HELMCHART_TIMEOUT" "release $namespace/$name to run chart version $version" \
+    release_deployed "$namespace" "$name" "$version" "$after"
+  migration_log "release $namespace/$name runs chart version $version ($(release_state "$namespace" "$name"))"
+}
+
+deployment_available() {
+  local deployment
+  deployment=$(kube_get deployments "$1" "$2") || exit 1
+  [ "$(jq -r '.status.availableReplicas // 0' <<<"${deployment:-null}")" -ge 1 ]
+}
+
+# chart_adoption_state prints what the adoption must leave as it is, as sorted "key<TAB>value"
+# lines: each mcc-* Bundle's generation, its BundleDeployment's deploymentID, and the clientID of
+# the fleet Cluster fleet-local/local.
+chart_adoption_state() {
+  local bundles deployments cluster
+  bundles=$(kube_list bundles.fleet.cattle.io fleet-local) || exit 1
+  deployments=$(kube_list bundledeployments.fleet.cattle.io) || exit 1
+  cluster=$(kube_get clusters.fleet.cattle.io fleet-local local) || exit 1
+  {
+    jq -r '.[] | select(.metadata.name | startswith("mcc-")) | "bundle/\(.metadata.name)/generation\t\(.metadata.generation)"' <<<"$bundles"
+    jq -r '.[] | (.metadata.labels // {}) as $l
+      | select($l["fleet.cattle.io/bundle-namespace"] == "fleet-local" and ($l["fleet.cattle.io/bundle-name"] // "" | startswith("mcc-")))
+      | "bundledeployment/\($l["fleet.cattle.io/bundle-name"])/deploymentID\t\(.spec.deploymentID)"' <<<"$deployments"
+    [ -z "$cluster" ] || jq -r '"fleetcluster/fleet-local/local/clientID\t\(.spec.clientID)"' <<<"$cluster"
+  } | LC_ALL=C sort
+}
+
+# chart_adoption_baseline CHARTS sets CHARTS_BASELINE to the state before the adoption, with the
+# revision of each release that Harvester takes over. The record keeps it, so a rerun compares
+# with the first state. It writes the record outside a command substitution, where bash would
+# ignore a failed write.
+chart_adoption_baseline() {
+  local release namespace revision status version
+  CHARTS_BASELINE=$(record_get chartsBaseline) || exit 1
+  [ -z "$CHARTS_BASELINE" ] || return 0
+  CHARTS_BASELINE=$(
+    chart_adoption_state
+    for release in $ADOPTED_RELEASES; do
+      namespace=$(jq -r --arg name "$release" '.[] | select(.metadata.name == $name) | .spec.targetNamespace' <<<"$1")
+      read -r revision status version <<<"$(release_state "$namespace" "$release")"
+      printf 'release/%s/%s/revision\t%s\n' "$namespace" "$release" "${revision:-0}"
+    done | LC_ALL=C sort
+  ) || exit 1
+  record_set chartsBaseline "$CHARTS_BASELINE"
+}
+
+fleet_took_over_local_cluster() {
+  local cluster
+  cluster=$(kube_get clusters.fleet.cattle.io fleet-local local) || exit 1
+  jq -e '.spec.kubeConfigSecret == "local-cluster"
+    and (.status.conditions // [] | any(.type == "Ready" and .status == "True"))' <<<"${cluster:-null}" >/dev/null
+}
+
+# Harvester takes over from Rancher what keeps delivering its charts: the ManagedChart
+# controller, fleet and the system-upgrade-controller. Rancher must be stopped, so
+# that two ManagedChart controllers never share the mcc-bundle apply set. The adoption changes no
+# ManagedChart, and so no Bundle: only fleet-controller, fleet-agent and the new controller start.
+# Without the embedded Rancher it applies the same HelmCharts, so an upgrade between releases
+# without Rancher moves them to this release's charts.
+migrate_rancher_adopt_charts() {
+  local charts chart name namespace baseline state after problems="" rancher=false line key want got sucgen
+  charts=$(system_helmcharts) || migration_fail "cannot render the system HelmCharts of this release"
+  [ "$(jq length <<<"$charts")" -gt 0 ] || migration_fail "this release renders no system HelmCharts"
+
+  if embedded_rancher_present; then
+    rancher=true
+    rancher_pods_gone || migration_fail "Rancher still runs, and two ManagedChart controllers must not run together"
+    chart_adoption_baseline "$charts"
+    baseline=$CHARTS_BASELINE
+    sucgen=$(jq -r '.metadata.generation // ""' <<<"$(kube_get deployments cattle-system system-upgrade-controller)")
+  fi
+
+  # The controller first, then fleet-crd before fleet, then SUC.
+  for name in harvester-managedchart-controller fleet-crd fleet mcc-local-managed-system-upgrade-controller; do
+    chart=$(jq -c --arg name "$name" '.[] | select(.metadata.name == $name)' <<<"$charts")
+    [ -n "$chart" ] || migration_fail "this release renders no HelmChart $name"
+    namespace=$(jq -r '.spec.targetNamespace' <<<"$chart")
+    after=0
+    if [ "$rancher" = true ]; then
+      after=$(line_value "$baseline" "release/$namespace/$name/revision")
+    fi
+    apply_helmchart "$chart"
+    wait_helmchart "$chart" "${after:-0}"
+    case $name in
+    harvester-managedchart-controller)
+      wait_for 300 "Deployment $namespace/$name to be available" deployment_available "$namespace" "$name"
+      ;;
+    fleet)
+      # With bootstrap on, standalone fleet manages fleet-local/local in place of Rancher.
+      wait_for 600 "fleet to manage the fleet Cluster fleet-local/local" fleet_took_over_local_cluster
+      ;;
+    mcc-local-managed-system-upgrade-controller)
+      wait_for 300 "the system-upgrade-controller to be available" deployment_available cattle-system system-upgrade-controller
+      ;;
+    esac
+  done
+
+  [ "$rancher" = true ] || return 0
+  # The checks of the adoption. Each one names what differs.
+  state=$(chart_adoption_state) || exit 1
+  while IFS= read -r line; do
+    key=${line%%$'\t'*}
+    want=${line#*$'\t'}
+    case $key in
+    release/*)
+      namespace=${key#release/}
+      name=${namespace#*/}
+      name=${name%/revision}
+      namespace=${namespace%%/*}
+      got=$(release_state "$namespace" "$name")
+      if [ "$want" != 0 ] && [ "${got%% *}" != "$((want + 1))" ]; then
+        problems+="release $namespace/$name is at revision ${got%% *}, not $((want + 1))"$'\n'
+      fi
+      ;;
+    *)
+      got=$(line_value "$state" "$key")
+      [ "$got" = "$want" ] || problems+="$key is ${got:-gone}, it was $want before the adoption"$'\n'
+      ;;
+    esac
+  done <<<"$baseline"
+  if [ -n "$problems" ]; then
+    while IFS= read -r line; do
+      [ -z "$line" ] || echo "[rancher-migration] adoption: $line" >&2
+    done <<<"$problems"
+    migration_fail "the chart adoption changed what it must keep"
+  fi
+  if [ -n "$sucgen" ] && [ "$sucgen" != "$(jq -r '.metadata.generation // ""' <<<"$(kube_get deployments cattle-system system-upgrade-controller)")" ]; then
+    migration_log "WARNING: the system-upgrade-controller Deployment changed, so its pod restarted"
+  fi
+  migration_log "Harvester's HelmCharts run the ManagedChart controller, fleet and the system-upgrade-controller; every mcc-* Bundle is unchanged"
+}

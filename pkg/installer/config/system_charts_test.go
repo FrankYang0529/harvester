@@ -89,3 +89,18 @@ func TestSystemChartsSystemDefaultRegistry(t *testing.T) {
 		}, values["global"], name)
 	}
 }
+
+func TestRenderSystemChartsMatchesTheBootstrapFile(t *testing.T) {
+	config := NewHarvesterConfig()
+	config.HarvesterChartVersion = "1.9.0"
+	config.FleetChartVersion = "110.0.3+up0.16.3"
+	config.SUCChartVersion = "110.0.0"
+	config.SystemDefaultRegistry = "registry.example.com"
+	resources, err := genBootstrapResources(config)
+	require.NoError(t, err)
+
+	rendered, err := RenderSystemCharts("1.9.0", "110.0.3+up0.16.3", "110.0.0", "registry.example.com")
+
+	require.NoError(t, err)
+	assert.Equal(t, resources["13-system-charts.yaml"], rendered, "an upgrade deploys the objects of a fresh install")
+}

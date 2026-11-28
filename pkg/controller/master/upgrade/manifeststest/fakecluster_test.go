@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"sigs.k8s.io/yaml"
+
+	"github.com/harvester/harvester/pkg/installer/config"
 )
 
 // The test binary doubles as kubectl, helm and curl for the scripts under test. TestMain runs the
@@ -27,7 +29,12 @@ import (
 //   - Harvester's setting controller points the TLSStore at its certificate;
 //   - a Deployment scaled to 0 loses its pods, unless Rancher's scale-available controller, which
 //     runs while app=rancher pods do, scales it back to its management.cattle.io/scale-available
-//     count.
+//     count;
+//   - helm-controller upgrades the release of a HelmChart whose spec changed, and the charts it
+//     deploys act: the ManagedChart controller adopts the mcc-* Bundles, fleet with bootstrap on
+//     takes over fleet-local/local, and SUC keeps running.
+//
+// The binary also stands in for harvester-installer, and renders with the installer's own code.
 const stateEnv = "FAKE_CLUSTER_STATE"
 
 var resourceAliases = map[string]string{
@@ -39,6 +46,8 @@ var resourceAliases = map[string]string{
 	"deploy":                             "deployments",
 	"deployment":                         "deployments",
 	"deployments.apps":                   "deployments",
+	"helmchart":                          "helmcharts.helm.cattle.io",
+	"helmcharts":                         "helmcharts.helm.cattle.io",
 	"ingress":                            "ingresses",
 	"ingresses.networking.k8s.io":        "ingresses",
 	"managedchart":                       "managedcharts.management.cattle.io",
@@ -64,6 +73,7 @@ var kindResources = map[string]string{
 	"/Secret":                           "secrets",
 	"/Service":                          "services",
 	"apps/Deployment":                   "deployments",
+	"helm.cattle.io/HelmChart":          "helmcharts.helm.cattle.io",
 	"management.cattle.io/ManagedChart": "managedcharts.management.cattle.io",
 	"networking.k8s.io/Ingress":         "ingresses",
 	"upgrade.cattle.io/Plan":            "plans.upgrade.cattle.io",
@@ -84,6 +94,9 @@ var clusterScoped = map[string]bool{
 
 const (
 	helmReleases  = "helmreleases"
+	helmCharts    = "helmcharts.helm.cattle.io"
+	fleetBundles  = "bundles.fleet.cattle.io"
+	fleetClusters = "clusters.fleet.cattle.io"
 	tlsStores     = "tlsstores.traefik.io"
 	managedCharts = "managedcharts.management.cattle.io"
 	plans         = "plans.upgrade.cattle.io"
@@ -242,6 +255,8 @@ func runFake(dir, tool string, args []string) int {
 		out, err = c.helm(args)
 	case "curl":
 		return c.curl(args)
+	case "harvester-installer":
+		out, err = renderSystemCharts(args)
 	default:
 		err = fmt.Errorf("unknown tool %s", tool)
 	}
@@ -683,6 +698,8 @@ func (c *fakeCluster) store(resource string, before, after object) {
 		c.fleet(after)
 	case plans:
 		c.suc(after)
+	case helmCharts:
+		c.helmController(before, after)
 	case "settings.harvesterhci.io":
 		c.settingController(before, after)
 	case "clusterrepos.catalog.cattle.io":
@@ -822,7 +839,7 @@ func (c *fakeCluster) settingController(before, after object) {
 func (c *fakeCluster) helm(args []string) (string, error) {
 	var pos []string
 	namespace := ""
-	noHooks := false
+	noHooks, jsonOut := false, false
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; {
 		case a == "-n" || a == "--namespace":
@@ -833,6 +850,7 @@ func (c *fakeCluster) helm(args []string) (string, error) {
 		case a == "-a" || a == "--all" || a == "-o" && i+1 < len(args) && args[i+1] == "json":
 			if a == "-o" {
 				i++
+				jsonOut = true
 			}
 		case strings.HasPrefix(a, "-"):
 			return "", fmt.Errorf("fake helm: unsupported flag %s", a)
@@ -850,7 +868,13 @@ func (c *fakeCluster) helm(args []string) (string, error) {
 		if !ok {
 			return "", fmt.Errorf("Error: release: not found")
 		}
-		return "STATUS: deployed\n", nil
+		revision, status, version := releaseState(obj)
+		if jsonOut {
+			b, _ := json.Marshal(object{"name": release, "namespace": namespace, "version": revision,
+				"info": object{"status": status}, "chart": object{"metadata": object{"version": version}}})
+			return string(b) + "\n", nil
+		}
+		return "STATUS: " + status + "\n", nil
 	case "get values":
 		if !ok {
 			return "", fmt.Errorf("Error: release: not found")
@@ -997,4 +1021,118 @@ func must(err error) {
 	if err != nil {
 		panic(err)
 	}
+}
+
+// releaseState returns the revision, status and chart version of a release. A release object
+// without them is a deployed first revision.
+func releaseState(release object) (float64, string, string) {
+	revision, _ := release["revision"].(float64)
+	if revision == 0 {
+		revision = 1
+	}
+	status := str(release["status"])
+	if status == "" {
+		status = "deployed"
+	}
+	return revision, status, str(release["chartVersion"])
+}
+
+// helmController runs helm upgrade, or helm install, for a HelmChart whose spec changed. The flag
+// helm-fails-<name> makes the revision fail, and helm-controller-stopped runs nothing.
+func (c *fakeCluster) helmController(before, after object) {
+	if before != nil && reflect.DeepEqual(before["spec"], after["spec"]) || c.flag("helm-controller-stopped") {
+		return
+	}
+	name := str(mapAt(after, "metadata")["name"])
+	spec := mapAt(after, "spec")
+	namespace := str(spec["targetNamespace"])
+	values := object{}
+	if content := str(spec["valuesContent"]); content != "" {
+		must(yaml.Unmarshal([]byte(content), &values))
+	}
+	release, ok := c.get(helmReleases, namespace, name)
+	revision := float64(0)
+	if ok {
+		revision, _, _ = releaseState(release)
+	} else {
+		release = object{"apiVersion": "helm/v3", "kind": "Release", "metadata": object{"name": name, "namespace": namespace}}
+	}
+	release["revision"] = revision + 1
+	release["chartVersion"] = spec["version"]
+	release["values"] = values
+	release["status"] = "deployed"
+	if c.flag("helm-fails-" + name) {
+		release["status"] = "failed"
+		c.put(helmReleases, release)
+		return
+	}
+	c.put(helmReleases, release)
+
+	switch name {
+	case "harvester-managedchart-controller":
+		c.put("deployments", object{"apiVersion": "apps/v1", "kind": "Deployment",
+			"metadata": object{"name": name, "namespace": namespace, "uid": "uid-" + name, "generation": float64(1)},
+			"status":   object{"availableReplicas": float64(1)}})
+		// It adopts Rancher's Bundles: wrangler rewrites the applied annotation once and leaves the
+		// spec, unless the flag controller-changes-bundles makes it rewrite the spec too.
+		for _, bundle := range c.list(fleetBundles, "fleet-local") {
+			meta := mapAt(bundle, "metadata")
+			if !strings.HasPrefix(str(meta["name"]), "mcc-") {
+				continue
+			}
+			mapAt(meta, "annotations")["objectset.rio.cattle.io/applied"] = "harvester-managedchart-controller"
+			if c.flag("controller-changes-bundles") {
+				meta["generation"] = meta["generation"].(float64) + 1
+			}
+			c.put(fleetBundles, bundle)
+		}
+	case "fleet":
+		cluster, ok := c.get(fleetClusters, "fleet-local", "local")
+		if enabled, _ := mapAt(values, "bootstrap")["enabled"].(bool); enabled && ok {
+			mapAt(cluster, "spec")["kubeConfigSecret"] = "local-cluster"
+			if c.flag("fleet-new-client-id") {
+				mapAt(cluster, "spec")["clientID"] = "a-new-client-id"
+			}
+			mapAt(cluster, "status")["conditions"] = []any{object{"type": "Ready", "status": "True"}}
+			c.put(fleetClusters, cluster)
+			// fleet-agent restarts once with its new kubeconfig.
+			for _, pod := range c.list("pods", "cattle-fleet-local-system") {
+				mapAt(pod, "metadata")["uid"] = "uid-restarted-" + str(mapAt(pod, "metadata")["name"])
+				c.put("pods", pod)
+			}
+		}
+		for _, d := range []string{"gitjob", "helmops"} {
+			if enabled, _ := mapAt(values, map[string]string{"gitjob": "gitops", "helmops": "helmops"}[d])["enabled"].(bool); !enabled {
+				c.remove("deployments", namespace, d)
+			}
+		}
+	case "mcc-local-managed-system-upgrade-controller":
+		// The Deployment changes, and its pod restarts, only when the rendered values change.
+		suc, ok := c.get("deployments", "cattle-system", "system-upgrade-controller")
+		if !ok {
+			suc = object{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": object{
+				"name": "system-upgrade-controller", "namespace": "cattle-system", "uid": "uid-system-upgrade-controller"}}
+		}
+		meta := mapAt(suc, "metadata")
+		if prev, _ := suc["renderedValues"].(map[string]any); prev == nil || !reflect.DeepEqual(prev, map[string]any(values)) {
+			gen, _ := meta["generation"].(float64)
+			meta["generation"] = gen + 1
+		}
+		suc["renderedValues"] = values
+		mapAt(suc, "status")["availableReplicas"] = float64(1)
+		c.put("deployments", suc)
+	}
+}
+
+// renderSystemCharts answers harvester-installer render-system-charts with the installer's code.
+func renderSystemCharts(args []string) (string, error) {
+	if len(args) == 0 || args[0] != "render-system-charts" {
+		return "", fmt.Errorf("fake harvester-installer: unsupported command %v", args)
+	}
+	flags := map[string]string{}
+	for i := 1; i+1 < len(args); i += 2 {
+		flags[strings.TrimPrefix(args[i], "--")] = args[i+1]
+	}
+	return config.RenderSystemCharts(flags["harvester-chart-version"], flags["fleet-chart-version"],
+		flags["suc-chart-version"], flags["system-default-registry"])
 }

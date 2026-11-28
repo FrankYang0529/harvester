@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +18,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/yaml"
+
+	"github.com/harvester/harvester/pkg/installer/config"
 )
 
 const (
@@ -25,18 +29,21 @@ const (
 	targetChartVersion = "1.11.0"
 	vip                = "192.168.100.10"
 	kubevirtVersion    = "1.9.1-150700.3.5"
+	fleetChartVersion  = "110.0.3+up0.16.3"
+	sucChartVersion    = "110.0.0"
 
 	// The repo values that detect_repo and detect_upgrade read from the upgrade repo and the
 	// Upgrade, for tests that run upgrade steps of today.
 	repoValues = "REPO_HARVESTER_VERSION=v1.11.0; REPO_OS_VERSION=v1.11.0; REPO_HARVESTER_CHART_VERSION=" + targetChartVersion +
 		"; REPO_KUBEVIRT_VERSION=" + kubevirtVersion +
-		"; REPO_MONITORING_CHART_VERSION=108.0.0; REPO_LOGGING_CHART_VERSION=108.0.0; UPGRADE_PREVIOUS_VERSION=v1.9.1; "
+		"; REPO_MONITORING_CHART_VERSION=108.0.0; REPO_LOGGING_CHART_VERSION=108.0.0; UPGRADE_PREVIOUS_VERSION=v1.9.1" +
+		"; REPO_FLEET_CHART_VERSION=" + fleetChartVersion + "; REPO_SUC_CHART_VERSION=" + sucChartVersion + "; "
 )
 
 func TestMain(m *testing.M) {
 	if dir := os.Getenv(stateEnv); dir != "" {
 		switch tool := filepath.Base(os.Args[0]); tool {
-		case "kubectl", "helm", "curl":
+		case "kubectl", "helm", "curl", "harvester-installer":
 			os.Exit(runFake(dir, tool, os.Args[1:]))
 		}
 	}
@@ -67,7 +74,7 @@ func newFixture(t *testing.T) *fixture {
 	for _, dir := range []string{f.dir, f.bin, f.tmp} {
 		require.NoError(t, os.MkdirAll(dir, 0o755))
 	}
-	for _, tool := range []string{"kubectl", "helm", "curl"} {
+	for _, tool := range []string{"kubectl", "helm", "curl", "harvester-installer"} {
 		require.NoError(t, os.Symlink(self, filepath.Join(f.bin, tool)))
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(f.bin, "sleep"), []byte("#!/bin/sh\nexit 0\n"), 0o755))
@@ -193,7 +200,8 @@ func (f *fixture) types() {
 		"apiservices", "plans.upgrade.cattle.io", "users.management.cattle.io", "clusters.management.cattle.io",
 		managedCharts, "settings.harvesterhci.io", tlsStores, "validatingwebhookconfigurations",
 		"mutatingwebhookconfigurations", "virtualmachineinstances.kubevirt.io", helmReleases, "storageclasses",
-		"settings.longhorn.io", "kubevirts.kubevirt.io"} {
+		"settings.longhorn.io", "kubevirts.kubevirt.io", helmCharts, fleetBundles, "bundledeployments.fleet.cattle.io",
+		fleetClusters} {
 		f.install(r)
 	}
 	// v1.9 keeps the VIP only here: it has no Service kube-system/ingress-expose and no ConfigMap
@@ -231,6 +239,29 @@ func (f *fixture) types() {
 			"status":   object{"observedGeneration": float64(1), "summary": object{"ready": float64(1)}, "unavailable": float64(0)},
 		})
 	}
+}
+
+// managedChartBundles are the Bundles that the harvester ManagedCharts render, and the namespace of
+// their BundleDeployments.
+var managedChartBundles = []string{"mcc-harvester", "mcc-harvester-crd", "mcc-rancher-logging-crd", "mcc-rancher-monitoring-crd"}
+
+const bundleDeploymentNamespace = "cluster-fleet-local-local-1a3d67d0a899"
+
+// fleetState adds what fleet keeps for the ManagedCharts: the Bundles, their BundleDeployments, the
+// agent's own Bundle, and the fleet Cluster fleet-local/local with the kubeconfig Secret it uses.
+func (f *fixture) fleetState(kubeConfigSecret string) {
+	for _, b := range append(managedChartBundles, "fleet-agent-local") {
+		f.add(fleetBundles, "fleet.cattle.io/v1alpha1", "Bundle", "fleet-local", b, object{
+			"metadata": object{"generation": float64(2)}, "spec": object{"helm": object{"chart": b}}})
+		f.add("bundledeployments.fleet.cattle.io", "fleet.cattle.io/v1alpha1", "BundleDeployment", bundleDeploymentNamespace, b, object{
+			"metadata": object{"labels": labels("fleet.cattle.io/bundle-name", b, "fleet.cattle.io/bundle-namespace", "fleet-local")},
+			"spec":     object{"deploymentID": "s-" + b + ":0f3a"}})
+	}
+	f.add(fleetClusters, "fleet.cattle.io/v1alpha1", "Cluster", "fleet-local", "local", object{
+		"metadata": object{"finalizers": []any{"fleet.cattle.io/cluster-finalizer"}},
+		"spec":     object{"clientID": "client-6f2d", "kubeConfigSecret": kubeConfigSecret},
+		"status":   object{"conditions": []any{object{"type": "Ready", "status": "True"}}}})
+	f.add("pods", "v1", "Pod", "cattle-fleet-local-system", "fleet-agent-0", object{"status": object{"phase": "Running"}})
 }
 
 // rancherCluster is a v1.9.1 cluster with three servers and a witness, as the previous release leaves it.
@@ -299,7 +330,39 @@ func rancherCluster(t *testing.T) *fixture {
 		"spec": object{"defaultCertificate": object{"secretName": "tls-rancher-internal"}}})
 	f.add("clusterrepos.catalog.cattle.io", "catalog.cattle.io/v1", "ClusterRepo", "", "harvester-charts", object{
 		"spec": object{"url": "http://harvester-cluster-repo.cattle-system/charts"}, "status": object{"downloadTime": "2026-11-27T10:00:00Z"}})
+
+	// Rancher installs fleet and SUC as system charts, at the versions that this release ships.
+	f.fleetState("local-kubeconfig")
+	f.add(helmReleases, "helm/v3", "Release", "cattle-fleet-system", "fleet-crd", object{"revision": float64(3), "chartVersion": fleetChartVersion})
+	f.add(helmReleases, "helm/v3", "Release", "cattle-fleet-system", "fleet", object{"revision": float64(3), "chartVersion": fleetChartVersion,
+		"values": object{"bootstrap": object{"enabled": false}, "apiServerURL": "https://192.168.100.10", "priorityClassName": "rancher-critical"}})
+	f.add(helmReleases, "helm/v3", "Release", "cattle-system", "mcc-local-managed-system-upgrade-controller", object{
+		"revision": float64(2), "chartVersion": sucChartVersion, "values": object{}})
+	for _, d := range []string{"fleet-controller", "gitjob", "helmops"} {
+		f.add("deployments", "apps/v1", "Deployment", "cattle-fleet-system", d, object{"status": object{"availableReplicas": float64(1)}})
+	}
+	f.add("deployments", "apps/v1", "Deployment", "cattle-system", "system-upgrade-controller", object{
+		"metadata": object{"generation": float64(1)}, "renderedValues": object{}, "status": object{"availableReplicas": float64(1)}})
 	return f
+}
+
+// systemHelmCharts are the HelmCharts that a fresh install of the target version applies.
+func systemHelmCharts(t *testing.T, harvesterChartVersion, fleetVersion, sucVersion string) []object {
+	t.Helper()
+	rendered, err := config.RenderSystemCharts(harvesterChartVersion, fleetVersion, sucVersion, "")
+	require.NoError(t, err)
+	var doc struct {
+		Resources []object `json:"resources"`
+	}
+	require.NoError(t, yaml.Unmarshal([]byte(rendered), &doc))
+	var charts []object
+	for _, r := range doc.Resources {
+		if r["kind"] == "HelmChart" {
+			charts = append(charts, r)
+		}
+	}
+	require.Len(t, charts, 4)
+	return charts
 }
 
 // harvesterCluster is a cluster of this release, which never had the embedded Rancher.
@@ -315,6 +378,11 @@ func harvesterCluster(t *testing.T) *fixture {
 	// A cluster of this release runs Harvester's ManagedChart controller.
 	f.add("deployments", "apps/v1", "Deployment", "harvester-system", "harvester-managedchart-controller", object{
 		"status": object{"availableReplicas": float64(1)}})
+	// rancherd applied the system HelmCharts once, and helm-controller installed them.
+	f.fleetState("local-cluster")
+	for _, chart := range systemHelmCharts(t, targetChartVersion, fleetChartVersion, sucChartVersion) {
+		f.store(helmCharts, nil, chart)
+	}
 	return f
 }
 
@@ -786,7 +854,13 @@ func TestMainOrdersTheMigration(t *testing.T) {
 		if c.Resource == managedCharts || c.Tool == "step" || c.Name == "rancher-expose" {
 			assert.Less(t, i, scale, "%s %s %s/%s comes before Rancher stops", c.Tool, c.Verb, c.Namespace, c.Name)
 		}
+		// Harvester's ManagedChart controller and fleet's new owner start only after Rancher's
+		// controllers stopped.
+		if c.Resource == helmCharts {
+			assert.Greater(t, i, scale, "%s %s/%s comes after Rancher stops", c.Verb, c.Namespace, c.Name)
+		}
 	}
+	assert.GreaterOrEqual(t, index(changes, isWrite(helmCharts, "kube-system", "fleet")), 0, "the fleet HelmChart is applied")
 	for _, c := range changes {
 		if c.Tool == "helm" {
 			assert.Contains(t, c.Args, "--no-hooks", "nothing uninstalls with hooks")
@@ -829,6 +903,11 @@ func (f *fixture) essentials(t *testing.T) object {
 		}
 		if strings.Contains(path, "bundledeployments.fleet.cattle.io") {
 			delete(mapAt(obj, "spec"), "deploymentID")
+		}
+		// The adoption's baseline holds the Bundle generations at its start, which depend on how
+		// often the ManagedChart steps before it ran.
+		if strings.HasSuffix(path, "harvester-rancher-migration.json") {
+			delete(mapAt(obj, "data"), "chartsBaseline")
 		}
 		rel, _ := filepath.Rel(root, path)
 		all[rel] = obj
@@ -1104,4 +1183,176 @@ func TestStopRancherWithoutRancher(t *testing.T) {
 	f.mustRun(t, repoValues+"migrate_rancher_stop_rancher")
 
 	assert.Empty(t, f.changes(t))
+}
+
+// beforeAdopt brings a Rancher cluster to the state that the migration leaves before it adopts the charts.
+func beforeAdopt(t *testing.T, f *fixture) {
+	t.Helper()
+	beforeStop(t, f)
+	f.mustRun(t, repoValues+"migrate_rancher_stop_rancher")
+}
+
+// bundleSpecs are the Bundles and BundleDeployments of the ManagedCharts, without the
+// annotations that their owner rewrites.
+func (f *fixture) bundleSpecs(t *testing.T) object {
+	t.Helper()
+	all := object{}
+	for _, b := range managedChartBundles {
+		bundle := f.object(t, fleetBundles, "fleet-local", b)
+		all["bundle/"+b] = object{"generation": mapAt(bundle, "metadata")["generation"], "spec": bundle["spec"]}
+		all["bundledeployment/"+b] = f.object(t, "bundledeployments.fleet.cattle.io", bundleDeploymentNamespace, b)["spec"]
+	}
+	return all
+}
+
+func TestAdoptChartsTakesOverFromRancher(t *testing.T) {
+	f := rancherCluster(t)
+	beforeAdopt(t, f)
+	bundles := f.bundleSpecs(t)
+	clientID := mapAt(f.object(t, fleetClusters, "fleet-local", "local"), "spec")["clientID"]
+	deploymentID := mapAt(f.object(t, "bundledeployments.fleet.cattle.io", bundleDeploymentNamespace, "mcc-harvester"), "spec")["deploymentID"]
+	start := len(f.changes(t))
+
+	out := f.mustRun(t, repoValues+"migrate_rancher_adopt_charts")
+
+	// The four HelmCharts of a fresh install exist, as the installer renders them.
+	for _, want := range systemHelmCharts(t, targetChartVersion, fleetChartVersion, sucChartVersion) {
+		name := str(mapAt(want, "metadata")["name"])
+		got := f.object(t, helmCharts, "kube-system", name)
+		assert.Equal(t, want["spec"], got["spec"], name)
+		assert.Equal(t, mapAt(want, "metadata")["labels"], mapAt(got, "metadata")["labels"], name)
+	}
+	// Each release that Rancher installed continues at revision n+1, and the controller is new.
+	for _, r := range []struct {
+		namespace, name string
+		revision        float64
+	}{
+		{"cattle-fleet-system", "fleet-crd", 4},
+		{"cattle-fleet-system", "fleet", 4},
+		{"cattle-system", "mcc-local-managed-system-upgrade-controller", 3},
+		{"harvester-system", "harvester-managedchart-controller", 1},
+	} {
+		revision, status, _ := releaseState(f.object(t, helmReleases, r.namespace, r.name))
+		assert.Equal(t, r.revision, revision, r.name)
+		assert.Equal(t, "deployed", status, r.name)
+	}
+	assert.Equal(t, true, mapAt(mapAt(f.object(t, helmReleases, "cattle-fleet-system", "fleet"), "values"), "bootstrap")["enabled"])
+	// fleet manages fleet-local/local in place, and gitjob and helmops are gone.
+	cluster := f.object(t, fleetClusters, "fleet-local", "local")
+	assert.Equal(t, "local-cluster", mapAt(cluster, "spec")["kubeConfigSecret"])
+	assert.Equal(t, clientID, mapAt(cluster, "spec")["clientID"])
+	assert.False(t, f.exists("deployments", "cattle-fleet-system", "gitjob"))
+	assert.False(t, f.exists("deployments", "cattle-fleet-system", "helmops"))
+	// No Bundle changed, so no harvester chart was redeployed, and the SUC pod stayed.
+	assert.Equal(t, bundles, f.bundleSpecs(t))
+	assert.Equal(t, float64(1), mapAt(f.object(t, "deployments", "cattle-system", "system-upgrade-controller"), "metadata")["generation"])
+	assert.NotContains(t, out, "WARNING")
+	assert.Contains(t, out, "every mcc-* Bundle is unchanged")
+
+	// The changes: the baseline in the record, then the HelmCharts in the adoption order,
+	// and no ManagedChart.
+	var order []string
+	for _, c := range f.changesSince(t, start) {
+		assert.NotEqual(t, managedCharts, c.Resource, "the adoption changes no ManagedChart")
+		order = append(order, c.Verb+" "+c.Resource+" "+c.Name)
+	}
+	assert.Equal(t, []string{
+		"patch configmaps harvester-rancher-migration",
+		"create " + helmCharts + " harvester-managedchart-controller",
+		"create " + helmCharts + " fleet-crd",
+		"create " + helmCharts + " fleet",
+		"create " + helmCharts + " mcc-local-managed-system-upgrade-controller",
+	}, order)
+	baseline := mapAt(f.object(t, "configmaps", "harvester-system", "harvester-rancher-migration"), "data")["chartsBaseline"]
+	assert.Contains(t, baseline, "release/cattle-fleet-system/fleet/revision\t3")
+	assert.Contains(t, baseline, fmt.Sprintf("bundledeployment/mcc-harvester/deploymentID\t%s", deploymentID))
+
+	// A rerun finds everything adopted.
+	before := len(f.changes(t))
+	f.mustRun(t, repoValues+"migrate_rancher_adopt_charts")
+	assert.Empty(t, f.changesSince(t, before))
+}
+
+func TestAdoptChartsWaitsForRancherToStop(t *testing.T) {
+	f := rancherCluster(t)
+	beforeStop(t, f)
+	before := len(f.changes(t))
+
+	out, err := f.script(t, repoValues+"migrate_rancher_adopt_charts")
+
+	require.Error(t, err)
+	assert.Contains(t, out, "two ManagedChart controllers must not run together")
+	assert.Empty(t, f.changesSince(t, before))
+}
+
+func TestAdoptChartsFailsWhenItChangesWhatItMustKeep(t *testing.T) {
+	for _, tc := range []struct {
+		flag, problem string
+	}{
+		{"controller-changes-bundles", "bundle/mcc-harvester/generation is %d, it was %d before the adoption"},
+		{"fleet-new-client-id", "fleetcluster/fleet-local/local/clientID is a-new-client-id, it was client-6f2d before the adoption"},
+	} {
+		t.Run(tc.flag, func(t *testing.T) {
+			f := rancherCluster(t)
+			beforeAdopt(t, f)
+			f.setFlag(tc.flag, "")
+			if strings.Contains(tc.problem, "%d") {
+				gen := int(mapAt(f.object(t, fleetBundles, "fleet-local", "mcc-harvester"), "metadata")["generation"].(float64))
+				tc.problem = fmt.Sprintf(tc.problem, gen+1, gen)
+			}
+
+			out, err := f.script(t, repoValues+"migrate_rancher_adopt_charts")
+
+			require.Error(t, err)
+			assert.Contains(t, out, "adoption: "+tc.problem)
+			assert.Contains(t, out, "the chart adoption changed what it must keep")
+		})
+	}
+}
+
+func TestAdoptChartsFailsWhenARevisionFails(t *testing.T) {
+	f := rancherCluster(t)
+	beforeAdopt(t, f)
+	f.setFlag("helm-fails-fleet", "")
+
+	out, err := f.script(t, repoValues+"MIGRATION_POLL_SECONDS=100; HELMCHART_TIMEOUT=100; migrate_rancher_adopt_charts")
+
+	require.Error(t, err)
+	assert.Contains(t, out, "gave up after 100s waiting for release cattle-fleet-system/fleet to run chart version "+fleetChartVersion)
+	assert.False(t, f.exists(helmCharts, "kube-system", "mcc-local-managed-system-upgrade-controller"), "SUC waits for fleet")
+}
+
+func TestAdoptChartsWithoutRancher(t *testing.T) {
+	f := harvesterCluster(t)
+
+	f.mustRun(t, repoValues+"migrate_rancher_adopt_charts")
+
+	assert.Empty(t, f.changes(t))
+}
+
+// An upgrade between releases without Rancher moves the HelmCharts to the new charts, with a merge
+// patch that keeps forceConflicts.
+func TestAdoptChartsMovesHelmChartsToThisRelease(t *testing.T) {
+	f := harvesterCluster(t)
+	for _, chart := range systemHelmCharts(t, sourceChartVersion, "109.0.0+up0.15.0", "109.0.0") {
+		name := str(mapAt(chart, "metadata")["name"])
+		mapAt(chart, "metadata")["labels"] = object{}
+		f.store(helmCharts, f.object(t, helmCharts, "kube-system", name), chart)
+	}
+
+	f.mustRun(t, repoValues+"migrate_rancher_adopt_charts")
+
+	for _, want := range systemHelmCharts(t, targetChartVersion, fleetChartVersion, sucChartVersion) {
+		name := str(mapAt(want, "metadata")["name"])
+		got := f.object(t, helmCharts, "kube-system", name)
+		assert.Equal(t, want["spec"], got["spec"], name)
+		assert.Equal(t, "harvester", mapAt(mapAt(got, "metadata"), "labels")["harvesterhci.io/managed-by"], name)
+		revision, _, version := releaseState(f.object(t, helmReleases, str(mapAt(want, "spec")["targetNamespace"]), name))
+		assert.Equal(t, float64(3), revision, name)
+		assert.Equal(t, mapAt(want, "spec")["version"], version, name)
+	}
+	for _, c := range f.changes(t) {
+		assert.Equal(t, "patch", c.Verb)
+		assert.Contains(t, c.Args, "merge")
+	}
 }

@@ -41,6 +41,9 @@ detect_repo()
   REPO_LOGGING_CHART_VERSION=$(yq -e e '.loggingChart' $release_file)
   REPO_LOGGING_CHART_HARVESTER_EVENTROUTER_VERSION=$(yq -e e '.loggingChartHarvesterEventRouter' $release_file)
   REPO_KUBEVIRT_VERSION=$(yq -e e '.kubevirt' $release_file)
+  # The charts that Harvester deploys with HelmCharts in place of the embedded Rancher.
+  REPO_FLEET_CHART_VERSION=$(yq e '.fleetChart // ""' $release_file)
+  REPO_SUC_CHART_VERSION=$(yq e '.systemUpgradeControllerChart // ""' $release_file)
   # Value could be: 1. valid version string; 2. empty string
   REPO_HARVESTER_MIN_UPGRADABLE_VERSION=$(yq e '.minUpgradableVersion' $release_file)
 
