@@ -24,6 +24,9 @@ func Init(ctx context.Context, mgmtCtx *config.Management, options config.Option
 	if err := addAuthenticatedRoles(mgmtCtx.Apply); err != nil {
 		return err
 	}
+	if err := addAuthData(ctx, mgmtCtx, options.Namespace); err != nil {
+		return err
+	}
 
 	// Not applying the built-in templates and secrets in case users have edited them.
 	if err := createTemplates(mgmtCtx, publicNamespace); err != nil {

@@ -17,12 +17,15 @@ managedcharts.management.cattle.io
 # system-upgrade-controller
 plans.upgrade.cattle.io
 
-# Created by Harvester itself today (pkg/data/crd.go); a later stage decides which stay
+# Harvester's own auth and the Rancher-compatible API for the UI (pkg/data)
 apiservices.management.cattle.io
+clusters.management.cattle.io
 features.management.cattle.io
+settings.management.cattle.io
+users.management.cattle.io
+
+# Created by pkg/data/crd.go today but not used by Harvester's auth; a later stage removes them
 groupmembers.management.cattle.io
 groups.management.cattle.io
 nodedrivers.management.cattle.io
-settings.management.cattle.io
 tokens.management.cattle.io
-users.management.cattle.io
