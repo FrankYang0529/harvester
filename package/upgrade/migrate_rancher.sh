@@ -426,3 +426,58 @@ migrate_rancher_copy_data() {
   copy_ingress_ca
   ensure_local_cluster_provider
 }
+
+# With these annotations neither CAPI nor CAPR acts on a Machine, and deleting one would neither
+# drain nor delete its node.
+MACHINE_FREEZE_ANNOTATIONS='{"cluster.x-k8s.io/paused":"true","pre-drain.delete.hook.machine.cluster.x-k8s.io/harvester-teardown":"harvester","pre-terminate.delete.hook.machine.cluster.x-k8s.io/harvester-teardown":"harvester"}'
+
+# Freeze CAPI and CAPR before the harvester chart moves to this release, so that no CAPR plan
+# reaches a node afterwards. fleet keeps running.
+migrate_rancher_freeze_capi() {
+  local cluster machines name state controlplane waited=0
+  embedded_rancher_present || return 0
+
+  cluster=$(kube_get clusters.cluster.x-k8s.io fleet-local local) || exit 1
+  if [ -n "$cluster" ] && [ "$(jq -r '.spec.paused' <<<"$cluster")" != true ]; then
+    kubectl patch clusters.cluster.x-k8s.io local -n fleet-local --type merge -p '{"spec":{"paused":true}}'
+  fi
+  machines=$(kube_list machines.cluster.x-k8s.io fleet-local) || exit 1
+  for name in $(jq -r --argjson want "$MACHINE_FREEZE_ANNOTATIONS" \
+    '.[] | select((.metadata.annotations // {}) as $a | $want | keys | all(. as $k | $a | has($k)) | not) | .metadata.name' <<<"$machines"); do
+    kubectl patch machines.cluster.x-k8s.io "$name" -n fleet-local --type merge \
+      -p "{\"metadata\":{\"annotations\":$MACHINE_FREEZE_ANNOTATIONS}}"
+  done
+  # Its owner is the RKEControlPlane, which the migration deletes later. Rancher sets the owner only
+  # when it creates the Secret.
+  state=$(kube_get secrets fleet-local local-rke-state) || exit 1
+  if [ -n "$state" ] && [ "$(jq '.metadata.ownerReferences // [] | length' <<<"$state")" != 0 ]; then
+    kubectl patch secrets local-rke-state -n fleet-local --type merge -p '{"metadata":{"ownerReferences":null}}'
+  fi
+
+  cluster=$(kube_get clusters.cluster.x-k8s.io fleet-local local) || exit 1
+  [ -z "$cluster" ] || [ "$(jq -r '.spec.paused' <<<"$cluster")" = true ] ||
+    migration_fail "CAPI Cluster fleet-local/local is not paused"
+  machines=$(kube_list machines.cluster.x-k8s.io fleet-local) || exit 1
+  name=$(jq -r --argjson want "$MACHINE_FREEZE_ANNOTATIONS" \
+    '[.[] | select((.metadata.annotations // {}) as $a | $want | keys | all(. as $k | $a | has($k)) | not) | .metadata.name] | join(" ")' <<<"$machines")
+  [ -z "$name" ] || migration_fail "Machines without the freeze annotations: $name"
+  state=$(kube_get secrets fleet-local local-rke-state) || exit 1
+  [ -z "$state" ] || [ "$(jq '.metadata.ownerReferences // [] | length' <<<"$state")" = 0 ] ||
+    migration_fail "fleet-local/local-rke-state still has an owner"
+
+  # CAPR's planner reports that it stopped. A busy Rancher may take a while, which is no reason
+  # to stop the upgrade: the pause holds either way.
+  while [ -n "$cluster" ]; do
+    controlplane=$(kube_get rkecontrolplanes.rke.cattle.io fleet-local local) || exit 1
+    if [ -z "$controlplane" ] || jq -e '.status.conditions // [] | any(.type == "Ready" and (.message // "" | contains("paused")))' <<<"$controlplane" >/dev/null; then
+      break
+    fi
+    if [ "$waited" -ge 60 ]; then
+      migration_log "WARNING: RKEControlPlane fleet-local/local does not report the pause yet"
+      break
+    fi
+    sleep "$MIGRATION_POLL_SECONDS"
+    waited=$((waited + MIGRATION_POLL_SECONDS))
+  done
+  migration_log "CAPI and CAPR are frozen"
+}

@@ -598,3 +598,65 @@ func TestCopyDataWithoutRancher(t *testing.T) {
 
 	assert.Empty(t, f.changes(t))
 }
+
+func freezeAnnotations() object {
+	return object{
+		"cluster.x-k8s.io/paused": "true",
+		"pre-drain.delete.hook.machine.cluster.x-k8s.io/harvester-teardown":     "harvester",
+		"pre-terminate.delete.hook.machine.cluster.x-k8s.io/harvester-teardown": "harvester",
+	}
+}
+
+func TestFreezeStopsCAPIAndCAPR(t *testing.T) {
+	f := rancherCluster(t)
+	m := f.object(t, "machines.cluster.x-k8s.io", "fleet-local", "custom-2")
+	mapAt(m, "metadata")["annotations"] = freezeAnnotations()
+	f.put("machines.cluster.x-k8s.io", m)
+	tokenBefore := mapAt(f.object(t, "secrets", "fleet-local", "local-rke-state"), "data")
+
+	out := f.mustRun(t, "migrate_rancher_freeze_capi")
+
+	assert.Equal(t, true, mapAt(f.object(t, "clusters.cluster.x-k8s.io", "fleet-local", "local"), "spec")["paused"])
+	for _, name := range []string{"custom-1", "custom-2", "custom-3", "custom-4"} {
+		assert.Equal(t, freezeAnnotations(), mapAt(mapAt(f.object(t, "machines.cluster.x-k8s.io", "fleet-local", name), "metadata"), "annotations"), name)
+	}
+	state := f.object(t, "secrets", "fleet-local", "local-rke-state")
+	assert.NotContains(t, mapAt(state, "metadata"), "ownerReferences")
+	assert.Equal(t, tokenBefore, mapAt(state, "data"))
+	var patched []string
+	for _, c := range f.changes(t) {
+		patched = append(patched, c.Resource+"/"+c.Name)
+	}
+	assert.Equal(t, []string{
+		"clusters.cluster.x-k8s.io/local",
+		"machines.cluster.x-k8s.io/custom-1",
+		"machines.cluster.x-k8s.io/custom-3",
+		"machines.cluster.x-k8s.io/custom-4",
+		"secrets/local-rke-state",
+	}, patched, "the Machine that already had the annotations is left alone")
+	assert.Contains(t, out, "does not report the pause yet")
+
+	before := len(f.changes(t))
+	f.mustRun(t, "migrate_rancher_freeze_capi")
+	assert.Empty(t, f.changesSince(t, before))
+}
+
+func TestFreezeSeesThePlannerStop(t *testing.T) {
+	f := rancherCluster(t)
+	cp := f.object(t, "rkecontrolplanes.rke.cattle.io", "fleet-local", "local")
+	mapAt(cp, "status")["conditions"] = []any{object{"type": "Ready", "status": "Unknown", "message": "CAPI cluster or RKEControlPlane is paused"}}
+	f.put("rkecontrolplanes.rke.cattle.io", cp)
+
+	out := f.mustRun(t, "migrate_rancher_freeze_capi")
+
+	assert.NotContains(t, out, "WARNING")
+	assert.Contains(t, out, "CAPI and CAPR are frozen")
+}
+
+func TestFreezeWithoutRancher(t *testing.T) {
+	f := harvesterCluster(t)
+
+	f.mustRun(t, "migrate_rancher_freeze_capi")
+
+	assert.Empty(t, f.changes(t))
+}

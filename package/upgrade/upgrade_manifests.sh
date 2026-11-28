@@ -1669,6 +1669,7 @@ main() {
   detect_upgrade
   migrate_rancher_preflight
   migrate_rancher_copy_data
+  migrate_rancher_freeze_capi
   pre_upgrade_manifest
   preserve_overcommit_config
   pause_all_charts
