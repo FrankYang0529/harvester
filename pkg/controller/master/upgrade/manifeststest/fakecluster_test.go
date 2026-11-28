@@ -30,6 +30,9 @@ import (
 //   - a Deployment scaled to 0 loses its pods, unless Rancher's scale-available controller, which
 //     runs while app=rancher pods do, scales it back to its management.cattle.io/scale-available
 //     count;
+//   - deletion follows the API server: an object with finalizers waits for them, the garbage
+//     collector deletes or orphans its dependents, a CRD takes its objects with it and a
+//     Namespace its content, and the CAPI conversion webhook stops with capi-controller-manager;
 //   - helm-controller upgrades the release of a HelmChart whose spec changed, and the charts it
 //     deploys act: the ManagedChart controller adopts the mcc-* Bundles, fleet with bootstrap on
 //     takes over fleet-local/local, and SUC keeps running.
@@ -38,33 +41,38 @@ import (
 const stateEnv = "FAKE_CLUSTER_STATE"
 
 var resourceAliases = map[string]string{
-	"apiservice":                         "apiservices",
-	"apiservices.apiregistration.k8s.io": "apiservices",
-	"cm":                                 "configmaps",
-	"configmap":                          "configmaps",
-	"crd":                                "customresourcedefinitions",
-	"deploy":                             "deployments",
-	"deployment":                         "deployments",
-	"deployments.apps":                   "deployments",
-	"helmchart":                          "helmcharts.helm.cattle.io",
-	"helmcharts":                         "helmcharts.helm.cattle.io",
-	"ingress":                            "ingresses",
-	"ingresses.networking.k8s.io":        "ingresses",
-	"managedchart":                       "managedcharts.management.cattle.io",
-	"managedcharts":                      "managedcharts.management.cattle.io",
-	"mutatingwebhookconfiguration":       "mutatingwebhookconfigurations",
-	"namespace":                          "namespaces",
-	"node":                               "nodes",
-	"ns":                                 "namespaces",
-	"pod":                                "pods",
-	"sc":                                 "storageclasses",
-	"secret":                             "secrets",
-	"service":                            "services",
-	"setting.harvesterhci.io":            "settings.harvesterhci.io",
-	"setting.longhorn.io":                "settings.longhorn.io",
-	"storageclass":                       "storageclasses",
-	"svc":                                "services",
-	"validatingwebhookconfiguration":     "validatingwebhookconfigurations",
+	"apiservice":                             "apiservices",
+	"apiservices.apiregistration.k8s.io":     "apiservices",
+	"cm":                                     "configmaps",
+	"configmap":                              "configmaps",
+	"crd":                                    "customresourcedefinitions",
+	"clusterrole":                            "clusterroles",
+	"clusterroles.rbac.authorization.k8s.io": "clusterroles",
+	"clusterrolebinding":                     "clusterrolebindings",
+	"clusterrolebindings.rbac.authorization.k8s.io": "clusterrolebindings",
+	"priorityclass":                  "priorityclasses.scheduling.k8s.io",
+	"deploy":                         "deployments",
+	"deployment":                     "deployments",
+	"deployments.apps":               "deployments",
+	"helmchart":                      "helmcharts.helm.cattle.io",
+	"helmcharts":                     "helmcharts.helm.cattle.io",
+	"ingress":                        "ingresses",
+	"ingresses.networking.k8s.io":    "ingresses",
+	"managedchart":                   "managedcharts.management.cattle.io",
+	"managedcharts":                  "managedcharts.management.cattle.io",
+	"mutatingwebhookconfiguration":   "mutatingwebhookconfigurations",
+	"namespace":                      "namespaces",
+	"node":                           "nodes",
+	"ns":                             "namespaces",
+	"pod":                            "pods",
+	"sc":                             "storageclasses",
+	"secret":                         "secrets",
+	"service":                        "services",
+	"setting.harvesterhci.io":        "settings.harvesterhci.io",
+	"setting.longhorn.io":            "settings.longhorn.io",
+	"storageclass":                   "storageclasses",
+	"svc":                            "services",
+	"validatingwebhookconfiguration": "validatingwebhookconfigurations",
 }
 
 // kindResources maps "group/Kind" of a manifest to its resource.
@@ -72,6 +80,8 @@ var kindResources = map[string]string{
 	"/ConfigMap":                        "configmaps",
 	"/Secret":                           "secrets",
 	"/Service":                          "services",
+	"/Namespace":                        "namespaces",
+	"scheduling.k8s.io/PriorityClass":   "priorityclasses.scheduling.k8s.io",
 	"apps/Deployment":                   "deployments",
 	"helm.cattle.io/HelmChart":          "helmcharts.helm.cattle.io",
 	"management.cattle.io/ManagedChart": "managedcharts.management.cattle.io",
@@ -80,16 +90,19 @@ var kindResources = map[string]string{
 }
 
 var clusterScoped = map[string]bool{
-	"apiservices":                     true,
-	"clusters.management.cattle.io":   true,
-	"customresourcedefinitions":       true,
-	"mutatingwebhookconfigurations":   true,
-	"namespaces":                      true,
-	"nodes":                           true,
-	"settings.harvesterhci.io":        true,
-	"storageclasses":                  true,
-	"users.management.cattle.io":      true,
-	"validatingwebhookconfigurations": true,
+	"apiservices":                       true,
+	"clusterrolebindings":               true,
+	"clusterroles":                      true,
+	"priorityclasses.scheduling.k8s.io": true,
+	"clusters.management.cattle.io":     true,
+	"customresourcedefinitions":         true,
+	"mutatingwebhookconfigurations":     true,
+	"namespaces":                        true,
+	"nodes":                             true,
+	"settings.harvesterhci.io":          true,
+	"storageclasses":                    true,
+	"users.management.cattle.io":        true,
+	"validatingwebhookconfigurations":   true,
 }
 
 const (
@@ -280,6 +293,7 @@ type kubectlArgs struct {
 	patchFile      string
 	replicas       string
 	dryRun         string
+	cascade        string
 }
 
 func parseKubectl(args []string) (*kubectlArgs, error) {
@@ -321,6 +335,9 @@ func parseKubectl(args []string) (*kubectlArgs, error) {
 			k.replicas = value(&i, strings.TrimPrefix(a, "--replicas"))
 		case strings.HasPrefix(a, "--dry-run"):
 			k.dryRun = strings.TrimPrefix(a, "--dry-run=")
+		case strings.HasPrefix(a, "--cascade="):
+			k.cascade = strings.TrimPrefix(a, "--cascade=")
+		case a == "--wait=false":
 		case a == "--overwrite" || a == "--overwrite=true" || a == "--wait" || a == "--wait=true" || a == "-w" || strings.HasPrefix(a, "--watch"):
 		case strings.HasPrefix(a, "-"):
 			return nil, fmt.Errorf("fake kubectl: unsupported flag %s", a)
@@ -352,6 +369,11 @@ func (c *fakeCluster) kubectl(args []string) (string, error) {
 	}
 	verb := k.pos[0]
 	resource, names := target(k.pos[1:])
+	if verb == "get" || verb == "patch" || verb == "delete" {
+		if err := c.conversionDown(resource); err != nil {
+			return "", err
+		}
+	}
 	switch verb {
 	case "get":
 		return c.kubectlGet(k, k.pos[1], resource, names)
@@ -559,13 +581,23 @@ func (c *fakeCluster) kubectlPatch(k *kubectlArgs, resource string, names []stri
 	if err := json.Unmarshal(j, &patch); err != nil {
 		return "", err
 	}
-	if k.patchType != "merge" && k.patchType != "strategic" {
+	var after object
+	switch k.patchType {
+	case "merge", "strategic":
+		after = mergePatch(deepCopy(before), patch).(object)
+	case "json":
+		ops, _ := patch.([]any)
+		if after, err = jsonPatch(deepCopy(before).(object), ops); err != nil {
+			return "", err
+		}
+	default:
 		return "", fmt.Errorf("fake kubectl patch: unsupported type %q", k.patchType)
 	}
 	if err := c.record(mutation{Tool: "kubectl", Verb: "patch", Resource: resource, Namespace: k.namespace, Name: names[0], Args: args, Body: j}); err != nil {
 		return "", err
 	}
-	c.store(resource, before, mergePatch(deepCopy(before), patch).(object))
+	c.store(resource, before, after)
+	c.finishDeletion(resource, after)
 	return fmt.Sprintf("%s/%s patched\n", resource, names[0]), nil
 }
 
@@ -611,7 +643,8 @@ func (c *fakeCluster) kubectlDelete(k *kubectlArgs, resource string, names []str
 		if err := c.record(mutation{Tool: "kubectl", Verb: "delete", Resource: resource, Namespace: k.namespace, Name: name, Args: args}); err != nil {
 			return out, err
 		}
-		c.remove(resource, k.namespace, name)
+		obj, _ := c.get(resource, k.namespace, name)
+		c.deleteObject(resource, obj, k.cascade)
 		out += fmt.Sprintf("%s %q deleted\n", resource, name)
 	}
 	return out, nil
@@ -891,6 +924,13 @@ func (c *fakeCluster) helm(args []string) (string, error) {
 		if !noHooks {
 			c.nodeAction("helm ran the hooks of %s/%s", namespace, release)
 		}
+		// The release takes the objects of its manifest with it.
+		for _, r := range anyList(obj["resources"]) {
+			ref, _ := r.(map[string]any)
+			if o, ok := c.get(str(ref["resource"]), str(ref["namespace"]), str(ref["name"])); ok {
+				c.deleteObject(str(ref["resource"]), o, "")
+			}
+		}
 		c.remove(helmReleases, namespace, release)
 		return fmt.Sprintf("release %q uninstalled\n", release), nil
 	}
@@ -1135,4 +1175,236 @@ func renderSystemCharts(args []string) (string, error) {
 	}
 	return config.RenderSystemCharts(flags["harvester-chart-version"], flags["fleet-chart-version"],
 		flags["suc-chart-version"], flags["system-default-registry"])
+}
+
+func anyList(v any) []any {
+	l, _ := v.([]any)
+	return l
+}
+
+func finalizers(obj object) []any {
+	return anyList(mapAt(obj, "metadata")["finalizers"])
+}
+
+// deleteObject deletes an object as the API server does. With finalizers it only gets a
+// deletionTimestamp, and the propagation waits for the last finalizer.
+func (c *fakeCluster) deleteObject(resource string, obj object, cascade string) {
+	meta := mapAt(obj, "metadata")
+	if cascade == "" {
+		cascade = "background"
+	}
+	if cascade == "orphan" {
+		c.orphanDependents(str(meta["uid"]))
+	}
+	switch resource {
+	case "customresourcedefinitions":
+		c.deleteCRD(obj, cascade)
+		return
+	case "namespaces":
+		c.deleteNamespace(obj, cascade)
+		return
+	}
+	if len(finalizers(obj)) > 0 {
+		if meta["deletionTimestamp"] == nil {
+			meta["deletionTimestamp"] = "2026-11-27T00:00:00Z"
+			meta["fakePropagation"] = cascade
+			c.put(resource, obj)
+		}
+		return
+	}
+	c.remove(resource, str(meta["namespace"]), str(meta["name"]))
+	if cascade != "orphan" {
+		c.collectDependents(str(meta["uid"]))
+	}
+	c.crdGone(resource)
+}
+
+// finishDeletion removes an object that waited for its finalizers once the last one is gone.
+func (c *fakeCluster) finishDeletion(resource string, obj object) {
+	meta := mapAt(obj, "metadata")
+	if meta["deletionTimestamp"] == nil || len(finalizers(obj)) > 0 {
+		return
+	}
+	c.deleteObject(resource, obj, str(meta["fakePropagation"]))
+}
+
+// eachObject calls f for every stored object with its resource.
+func (c *fakeCluster) eachObject(f func(resource string, obj object)) {
+	types, _ := os.ReadDir(filepath.Join(c.dir, "objects"))
+	for _, t := range types {
+		for _, obj := range c.list(t.Name(), "") {
+			f(t.Name(), obj)
+		}
+	}
+}
+
+func ownedBy(obj object, uid string) bool {
+	for _, ref := range anyList(mapAt(obj, "metadata")["ownerReferences"]) {
+		if r, _ := ref.(map[string]any); uid != "" && str(r["uid"]) == uid {
+			return true
+		}
+	}
+	return false
+}
+
+// collectDependents plays the garbage collector after a background deletion.
+func (c *fakeCluster) collectDependents(uid string) {
+	c.eachObject(func(resource string, obj object) {
+		if ownedBy(obj, uid) {
+			if _, ok := c.get(resource, str(mapAt(obj, "metadata")["namespace"]), str(mapAt(obj, "metadata")["name"])); ok {
+				c.deleteObject(resource, obj, "background")
+			}
+		}
+	})
+}
+
+// orphanDependents removes the owner reference from the dependents, as an orphan deletion does.
+func (c *fakeCluster) orphanDependents(uid string) {
+	c.eachObject(func(resource string, obj object) {
+		if !ownedBy(obj, uid) {
+			return
+		}
+		meta := mapAt(obj, "metadata")
+		var refs []any
+		for _, ref := range anyList(meta["ownerReferences"]) {
+			if r, _ := ref.(map[string]any); str(r["uid"]) != uid {
+				refs = append(refs, ref)
+			}
+		}
+		if refs == nil {
+			delete(meta, "ownerReferences")
+		} else {
+			meta["ownerReferences"] = refs
+		}
+		c.put(resource, obj)
+	})
+}
+
+// deleteCRD deletes every object of the CRD. The CRD stays Terminating while an object waits for
+// a finalizer, and goes with the last one.
+func (c *fakeCluster) deleteCRD(crd object, cascade string) {
+	meta := mapAt(crd, "metadata")
+	name := str(meta["name"])
+	for _, obj := range c.list(name, "") {
+		c.deleteObject(name, obj, "background")
+	}
+	if meta["deletionTimestamp"] == nil {
+		meta["deletionTimestamp"] = "2026-11-27T00:00:00Z"
+		meta["fakePropagation"] = cascade
+		c.put("customresourcedefinitions", crd)
+	}
+	c.crdGone(name)
+}
+
+// crdGone ends a Terminating CRD whose last object is gone.
+func (c *fakeCluster) crdGone(resource string) {
+	crd, ok := c.get("customresourcedefinitions", "", resource)
+	if ok && mapAt(crd, "metadata")["deletionTimestamp"] != nil && len(c.list(resource, "")) == 0 {
+		c.remove("customresourcedefinitions", "", resource)
+		_ = os.Remove(filepath.Join(c.dir, "types", resource))
+	}
+}
+
+// deleteNamespace deletes the Namespace's content. It stays Terminating while an object in it
+// waits for a finalizer.
+func (c *fakeCluster) deleteNamespace(ns object, cascade string) {
+	meta := mapAt(ns, "metadata")
+	name := str(meta["name"])
+	left := false
+	c.eachObject(func(resource string, obj object) {
+		om := mapAt(obj, "metadata")
+		if clusterScoped[resource] || str(om["namespace"]) != name {
+			return
+		}
+		c.deleteObject(resource, obj, "background")
+		if _, ok := c.get(resource, name, str(om["name"])); ok {
+			left = true
+		}
+	})
+	if !left {
+		c.remove("namespaces", "", name)
+		c.collectDependents(str(meta["uid"]))
+		return
+	}
+	if meta["deletionTimestamp"] == nil {
+		meta["deletionTimestamp"] = "2026-11-27T00:00:00Z"
+		meta["fakePropagation"] = cascade
+		c.put("namespaces", ns)
+	}
+}
+
+// conversionDown fails a request for a CAPI resource whose CRD converts through the webhook of
+// capi-controller-manager while that Deployment runs no replica.
+func (c *fakeCluster) conversionDown(resource string) error {
+	crd, ok := c.get("customresourcedefinitions", "", resource)
+	if !ok || str(mapAt(mapAt(crd, "spec"), "conversion")["strategy"]) != "Webhook" {
+		return nil
+	}
+	if manager, ok := c.get("deployments", "cattle-capi-system", "capi-controller-manager"); ok {
+		if replicas, ok := mapAt(manager, "spec")["replicas"].(float64); !ok || replicas > 0 {
+			return nil
+		}
+	}
+	return fmt.Errorf("Error from server: conversion webhook for %s failed: Post \"https://capi-webhook-service.cattle-capi-system.svc:443/convert\": no endpoints available", resource)
+}
+
+// jsonPatch applies the test and remove operations of an RFC 6902 patch.
+func jsonPatch(obj object, ops []any) (object, error) {
+	for _, o := range ops {
+		op, _ := o.(map[string]any)
+		parts := strings.Split(strings.TrimPrefix(str(op["path"]), "/"), "/")
+		var parent any = map[string]any(obj)
+		for _, p := range parts[:len(parts)-1] {
+			parent = child(parent, p)
+		}
+		last := parts[len(parts)-1]
+		switch op["op"] {
+		case "test":
+			if !reflect.DeepEqual(child(parent, last), op["value"]) {
+				return nil, fmt.Errorf("The request is invalid: test failed at %s", op["path"])
+			}
+		case "remove":
+			switch p := parent.(type) {
+			case map[string]any:
+				if _, ok := p[last]; !ok {
+					return nil, fmt.Errorf("The request is invalid: remove of missing path %s", op["path"])
+				}
+				delete(p, last)
+			case []any:
+				i, err := strconv.Atoi(last)
+				if err != nil || i >= len(p) {
+					return nil, fmt.Errorf("The request is invalid: remove of missing path %s", op["path"])
+				}
+				setChild(map[string]any(obj), parts[:len(parts)-1], append(append([]any{}, p[:i]...), p[i+1:]...))
+			default:
+				return nil, fmt.Errorf("The request is invalid: remove of missing path %s", op["path"])
+			}
+		default:
+			return nil, fmt.Errorf("fake kubectl patch: unsupported JSON patch op %v", op["op"])
+		}
+	}
+	return obj, nil
+}
+
+func child(v any, key string) any {
+	switch t := v.(type) {
+	case map[string]any:
+		return t[key]
+	case []any:
+		if i, err := strconv.Atoi(key); err == nil && i < len(t) {
+			return t[i]
+		}
+	}
+	return nil
+}
+
+func setChild(root map[string]any, path []string, value any) {
+	var cur any = root
+	for i, p := range path {
+		if i == len(path)-1 {
+			cur.(map[string]any)[p] = value
+			return
+		}
+		cur = child(cur, p)
+	}
 }

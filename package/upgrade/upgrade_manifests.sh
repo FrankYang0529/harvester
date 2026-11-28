@@ -1001,6 +1001,7 @@ main() {
   migrate_rancher_stop_rancher
   # Harvester's HelmCharts take over only once Rancher is stopped.
   migrate_rancher_adopt_charts
+  migrate_rancher_remove_capi
 }
 
 # Run only when executed, so that tests can source this file.

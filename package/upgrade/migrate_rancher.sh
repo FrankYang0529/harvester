@@ -436,6 +436,11 @@ MACHINE_FREEZE_ANNOTATIONS='{"cluster.x-k8s.io/paused":"true","pre-drain.delete.
 migrate_rancher_freeze_capi() {
   local cluster machines name state controlplane waited=0
   embedded_rancher_present || return 0
+  # migrate_rancher_remove_capi records this before it stops CAPI, whose objects a rerun can then no longer read.
+  if [ -n "$(record_get capiRemovalBaseline)" ]; then
+    migration_log "CAPI is being removed, so there is nothing left to freeze"
+    return 0
+  fi
 
   cluster=$(kube_get clusters.cluster.x-k8s.io fleet-local local) || exit 1
   if [ -n "$cluster" ] && [ "$(jq -r '.spec.paused' <<<"$cluster")" != true ]; then
@@ -902,4 +907,241 @@ migrate_rancher_adopt_charts() {
     migration_log "WARNING: the system-upgrade-controller Deployment changed, so its pod restarted"
   fi
   migration_log "Harvester's HelmCharts run the ManagedChart controller, fleet and the system-upgrade-controller; every mcc-* Bundle is unchanged"
+}
+
+# The finalizers of Rancher's, CAPI's and turtles' controllers, which stopped and never remove
+# them. orphan and foregroundDeletion belong to the garbage collector and stay.
+JQ_STOPPED_FINALIZER='def stopped_finalizer: test("cattle\\.io/|cluster\\.x-k8s\\.io");'
+
+# strip_finalizers RESOURCE NAMESPACE NAME [FINALIZER] removes one named finalizer, or every
+# finalizer of a stopped controller, with a JSON patch that tests each value before it removes it.
+strip_finalizers() {
+  local obj patch
+  obj=$(kube_get "$1" "$2" "$3") || exit 1
+  [ -n "$obj" ] || return 0
+  patch=$(jq -c --arg only "${4:-}" "$JQ_STOPPED_FINALIZER"'
+    [.metadata.finalizers // [] | to_entries | reverse[]
+      | select(if $only == "" then (.value | stopped_finalizer) else .value == $only end)
+      | {op: "test", path: "/metadata/finalizers/\(.key)", value: .value},
+        {op: "remove", path: "/metadata/finalizers/\(.key)"}]' <<<"$obj")
+  [ "$patch" = "[]" ] || kubectl patch "$1" "$3" ${2:+-n "$2"} --type json -p "$patch" >/dev/null
+}
+
+object_gone() {
+  [ -z "$(kube_get "$1" "$2" "$3")" ]
+}
+
+# remove_object RESOURCE NAMESPACE NAME CASCADE deletes an object whose controller stopped: it
+# starts the deletion, so the cascade is set, then strips the finalizers that block it.
+remove_object() {
+  [ -n "$(kube_get "$1" "$2" "$3")" ] || return 0
+  kubectl delete "$1" "$3" ${2:+-n "$2"} --ignore-not-found --wait=false --cascade="$4" >/dev/null
+  strip_finalizers "$1" "$2" "$3"
+  wait_for 120 "$1 ${2:+$2/}$3 to be deleted" object_gone "$1" "$2" "$3"
+}
+
+# The groups of CAPI and turtles, whose CRDs the migration removes with their objects.
+JQ_CAPI_GROUP='def capi_group: . == "cluster.x-k8s.io" or endswith(".cluster.x-k8s.io") or . == "turtles-capi.cattle.io";'
+
+# remove_crds JQ-SELECT removes every CRD that the jq filter selects, with its objects: no
+# conversion webhook, no finalizer of a stopped controller, then the CRD.
+remove_crds() {
+  local crds crd objects line
+  crds=$(kube_list customresourcedefinitions) || exit 1
+  for crd in $(jq -r "$1"' | .metadata.name' <<<"$crds"); do
+    # A CRD whose conversion webhook ran in a stopped controller fails every request that needs a
+    # conversion. Its objects go with it, so the API server only has to change their apiVersion.
+    if [ "$(jq -r --arg name "$crd" '.[] | select(.metadata.name == $name) | .spec.conversion.strategy // "None"' <<<"$crds")" = Webhook ]; then
+      kubectl patch customresourcedefinitions "$crd" --type merge -p '{"spec":{"conversion":{"strategy":"None","webhook":null}}}' >/dev/null
+    fi
+    objects=$(kube_list "$crd") || exit 1
+    while IFS=$'\t' read -r line; do
+      [ -z "$line" ] || strip_finalizers "$crd" "${line%%/*}" "${line#*/}"
+    done <<<"$(jq -r "$JQ_STOPPED_FINALIZER"'.[] | select(.metadata.finalizers // [] | any(stopped_finalizer))
+      | "\(.metadata.namespace // "")/\(.metadata.name)"' <<<"$objects")"
+    kubectl delete customresourcedefinitions "$crd" --ignore-not-found --wait=false >/dev/null
+  done
+  for crd in $(jq -r "$1"' | .metadata.name' <<<"$crds"); do
+    wait_for 120 "CRD $crd to be deleted" object_gone customresourcedefinitions "" "$crd"
+  done
+}
+
+# delete_namespaces NAME... deletes the Namespaces and waits until they are gone.
+delete_namespaces() {
+  local ns
+  for ns in "$@"; do
+    [ -z "$(kube_get namespaces "" "$ns")" ] || kubectl delete namespaces "$ns" --ignore-not-found --wait=false >/dev/null
+  done
+  for ns in "$@"; do
+    wait_for 300 "Namespace $ns to be deleted" object_gone namespaces "" "$ns"
+  done
+}
+
+# scale_namespace_to_zero NAMESPACE scales every Deployment in it to 0 and waits for its pods.
+scale_namespace_to_zero() {
+  local deployments name
+  deployments=$(kube_list deployments "$1") || exit 1
+  for name in $(jq -r '.[] | select(.spec.replicas != 0) | .metadata.name' <<<"$deployments"); do
+    kubectl scale deployments "$name" -n "$1" --replicas=0 >/dev/null
+  done
+  wait_for 300 "the pods in $1 to stop" namespace_has_no_pods "$1"
+}
+
+namespace_has_no_pods() {
+  local pods
+  pods=$(kube_list pods "$1") || exit 1
+  [ "$(jq length <<<"$pods")" = 0 ]
+}
+
+# The CAPR and provisioning objects that the migration deletes, as "resource namespace" pairs.
+CAPR_OBJECTS="rkebootstraps.rke.cattle.io fleet-local
+custommachines.rke.cattle.io fleet-local
+rkecontrolplanes.rke.cattle.io fleet-local
+rkeclusters.rke.cattle.io fleet-local
+clusters.provisioning.cattle.io fleet-local
+clusterregistrationtokens.management.cattle.io local"
+
+# The kinds whose objects the garbage collector would delete after a CAPR object, and where those
+# may live: Rancher's machinery in fleet-local, local and cattle-system, and cluster RBAC.
+DEPENDENT_KINDS="secrets configmaps serviceaccounts roles.rbac.authorization.k8s.io rolebindings.rbac.authorization.k8s.io
+clusterroles.rbac.authorization.k8s.io clusterrolebindings.rbac.authorization.k8s.io namespaces deployments
+clusters.management.cattle.io clusters.fleet.cattle.io bundles.fleet.cattle.io managedcharts.management.cattle.io"
+
+# capr_dependents_problems prints every object that the garbage collector would delete with the
+# CAPR objects and that the cluster still needs. Rancher's own
+# objects are allowed. It logs every dependent, so the list can be compared with the live cluster.
+capr_dependents_problems() {
+  local uids="[]" resource namespace objects kind
+  while read -r resource namespace; do
+    objects=$(kube_list "$resource" "$namespace") || exit 1
+    uids=$(jq -c --argjson objects "$objects" '. + [$objects[].metadata.uid]' <<<"$uids")
+  done <<<"$CAPR_OBJECTS"
+  for kind in $DEPENDENT_KINDS; do
+    objects=$(kube_list "$kind") || exit 1
+    jq -r --arg kind "$kind" --argjson uids "$uids" '.[]
+      | select(.metadata.ownerReferences // [] | any(.uid as $u | $uids | index($u)))
+      | (.metadata.namespace // "") as $ns
+      | "\($kind) \(if $ns == "" then "" else $ns + "/" end)\(.metadata.name)\t\(
+          if ($kind | test("^(secrets|configmaps|serviceaccounts|roles|rolebindings)")) and ($ns | IN("fleet-local", "local", "cattle-system"))
+            and ($kind + "/" + $ns + "/" + .metadata.name) != "secrets/fleet-local/local-rke-state" then "allowed"
+          elif ($kind | test("^cluster(roles|rolebindings)\\.")) then "allowed"
+          else "needed" end)"' <<<"$objects"
+  done
+}
+
+# node_state prints, per node, its UID and whether it is cordoned, as sorted "key<TAB>value" lines.
+node_state() {
+  local nodes
+  nodes=$(kube_list nodes) || exit 1
+  jq -r '.[] | "node/\(.metadata.name)/uid\t\(.metadata.uid)", "node/\(.metadata.name)/unschedulable\t\(.spec.unschedulable // false)"' <<<"$nodes" | LC_ALL=C sort
+}
+
+# Remove turtles, CAPI and CAPR, which migrate_rancher_freeze_capi froze and no controller drives
+# any more. Nothing that runs can drain or delete a node, or remove an
+# etcd member, while their objects go. The fleet Cluster no longer uses local-kubeconfig, the
+# Secret that the provisioning Cluster owns, since migrate_rancher_adopt_charts.
+migrate_rancher_remove_capi() {
+  local cluster dependents needed before after machines name kind crds crd nodes problems="" members etcd line key want
+  embedded_rancher_present || return 0
+  rancher_pods_gone || migration_fail "Rancher still runs, and deleting CAPR objects would make it remove etcd members"
+  cluster=$(kube_get clusters.fleet.cattle.io fleet-local local) || exit 1
+  [ -z "$cluster" ] || [ "$(jq -r '.spec.kubeConfigSecret' <<<"$cluster")" = local-cluster ] ||
+    migration_fail "fleet still reaches the local cluster through local-kubeconfig, which goes with the provisioning Cluster"
+
+  dependents=$(capr_dependents_problems) || exit 1
+  while IFS= read -r line; do
+    [ -z "$line" ] || migration_log "the garbage collector deletes ${line%$'\t'*} (${line##*$'\t'})"
+  done <<<"$dependents"
+  needed=$(grep $'\tneeded$' <<<"$dependents" | cut -f1 | paste -sd, - || true)
+  [ -z "$needed" ] || migration_fail "deleting the CAPR objects would delete what the cluster needs: $needed"
+
+  before=$(record_get capiRemovalBaseline) || exit 1
+  if [ -z "$before" ]; then
+    before=$(node_state) || exit 1
+    record_set capiRemovalBaseline "$before"
+  fi
+
+  # Turtles first, because it would scale capi-controller-manager back up (W1 C14).
+  scale_namespace_to_zero cattle-turtles-system
+  scale_namespace_to_zero cattle-capi-system
+  for kind in validatingwebhookconfigurations mutatingwebhookconfigurations; do
+    for name in $(jq -r '.[] | select((.metadata.name | startswith("capi-")) or (.metadata.labels // {} | has("cluster.x-k8s.io/provider"))) | .metadata.name' <<<"$(kube_list "$kind")"); do
+      kubectl delete "$kind" "$name" --ignore-not-found >/dev/null
+    done
+  done
+  # Without the conversion webhook, requests on CAPI objects fail until their CRDs convert by
+  # apiVersion alone. Nothing else reads them, and they go in this step.
+  crds=$(kube_list customresourcedefinitions) || exit 1
+  for crd in $(jq -r "$JQ_CAPI_GROUP"'.[] | select((.spec.group | capi_group) and .spec.conversion.strategy == "Webhook") | .metadata.name' <<<"$crds"); do
+    kubectl patch customresourcedefinitions "$crd" --type merge -p '{"spec":{"conversion":{"strategy":"None","webhook":null}}}' >/dev/null
+  done
+
+  # Orphan deletions keep what CAPI owns, and only CAPI's own finalizers go.
+  if [ -n "$(kube_get clusters.cluster.x-k8s.io fleet-local local)" ]; then
+    kubectl delete clusters.cluster.x-k8s.io local -n fleet-local --ignore-not-found --wait=false --cascade=orphan >/dev/null
+    strip_finalizers clusters.cluster.x-k8s.io fleet-local local cluster.cluster.x-k8s.io
+    wait_for 120 "CAPI Cluster fleet-local/local to be deleted" object_gone clusters.cluster.x-k8s.io fleet-local local
+  fi
+  machines=$(kube_list machines.cluster.x-k8s.io fleet-local) || exit 1
+  for name in $(jq -r '.[].metadata.name' <<<"$machines"); do
+    kubectl delete machines.cluster.x-k8s.io "$name" -n fleet-local --ignore-not-found --wait=false --cascade=orphan >/dev/null
+    strip_finalizers machines.cluster.x-k8s.io fleet-local "$name" machine.cluster.x-k8s.io
+    wait_for 120 "CAPI Machine fleet-local/$name to be deleted" object_gone machines.cluster.x-k8s.io fleet-local "$name"
+  done
+  remove_crds "$JQ_CAPI_GROUP"'.[] | select(.spec.group | capi_group)'
+  if helm status rancher-turtles -n cattle-turtles-system >/dev/null 2>&1; then
+    helm uninstall rancher-turtles -n cattle-turtles-system --no-hooks
+  fi
+  for kind in clusterroles clusterrolebindings; do
+    for name in $(jq -r '.[] | select(.metadata.labels["cluster.x-k8s.io/provider"] == "cluster-api") | .metadata.name' <<<"$(kube_list "$kind")"); do
+      kubectl delete "$kind" "$name" --ignore-not-found >/dev/null
+    done
+  done
+  delete_namespaces cattle-capi-system cattle-turtles-system
+
+  # CAPR and provisioning objects go with the default propagation: the garbage collector takes
+  # their plan Secrets and service accounts, which the check above allows (W1 7.1).
+  while read -r resource namespace; do
+    for name in $(jq -r '.[].metadata.name' <<<"$(kube_list "$resource" "$namespace")"); do
+      remove_object "$resource" "$namespace" "$name" background
+    done
+  done <<<"$CAPR_OBJECTS"
+  # The UI reads the management Cluster local, so it stays without Rancher's finalizers.
+  strip_finalizers clusters.management.cattle.io "" local
+  # Nothing removes this finalizer since this release dropped the node remove controller.
+  for name in $(jq -r '.[] | select(.metadata.finalizers // [] | index("wrangler.cattle.io/node-remove-controller")) | .metadata.name' <<<"$(kube_list nodes)"); do
+    strip_finalizers nodes "" "$name" wrangler.cattle.io/node-remove-controller
+  done
+
+  # Postconditions: the nodes, their cordon state and the etcd members are as they were, and the
+  # cluster token's source stays until the migration is done.
+  after=$(node_state) || exit 1
+  while IFS= read -r line; do
+    key=${line%%$'\t'*}
+    want=${line#*$'\t'}
+    got=$(line_value "$after" "$key")
+    [ "$got" = "$want" ] || problems+="$key is ${got:-gone}, it was $want"$'\n'
+  done <<<"$before"
+  nodes=$(kube_list nodes) || exit 1
+  line=$(jq -r '.[] | select(.metadata.annotations // {} | has("etcd.rke2.cattle.io/remove")) | "node \(.metadata.name) has a pending etcd member removal"' <<<"$nodes")
+  [ -z "$line" ] || problems+="$line"$'\n'
+  etcd=$(record_get baseline) || exit 1
+  etcd=$(jq -rR 'select(startswith("etcd/"))' <<<"$etcd" | LC_ALL=C sort)
+  if [ -n "$etcd" ]; then
+    members=$(etcd_member_lines) || exit 1
+    members=$(LC_ALL=C sort <<<"$members")
+    if [ -z "$members" ]; then
+      migration_log "WARNING: cannot list the etcd members to compare them with the baseline"
+    elif [ "$members" != "$etcd" ]; then
+      problems+="the etcd members are $(tr '\t\n' '= ' <<<"$members"), they were $(tr '\t\n' '= ' <<<"$etcd")"$'\n'
+    fi
+  fi
+  [ -n "$(kube_get secrets fleet-local local-rke-state)" ] || problems+="fleet-local/local-rke-state is gone"$'\n'
+  if [ -n "$problems" ]; then
+    while IFS= read -r line; do
+      [ -z "$line" ] || echo "[rancher-migration] CAPI removal: $line" >&2
+    done <<<"$problems"
+    migration_fail "removing CAPI and CAPR changed the nodes or the etcd members"
+  fi
+  migration_log "turtles, CAPI and CAPR are removed; the nodes and the etcd members are unchanged"
 }

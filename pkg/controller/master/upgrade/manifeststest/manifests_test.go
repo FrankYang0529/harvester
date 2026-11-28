@@ -150,8 +150,14 @@ func (f *fixture) nodeActions(t *testing.T) []string {
 }
 
 func (f *fixture) object(t *testing.T, resource, namespace, name string) object {
-	t.Helper()
 	obj, ok := f.get(resource, namespace, name)
+	if t == nil {
+		if !ok {
+			panic(fmt.Sprintf("%s %s/%s is missing", resource, namespace, name))
+		}
+		return obj
+	}
+	t.Helper()
 	require.True(t, ok, "%s %s/%s is missing", resource, namespace, name)
 	return obj
 }
@@ -343,7 +349,118 @@ func rancherCluster(t *testing.T) *fixture {
 	}
 	f.add("deployments", "apps/v1", "Deployment", "cattle-system", "system-upgrade-controller", object{
 		"metadata": object{"generation": float64(1)}, "renderedValues": object{}, "status": object{"availableReplicas": float64(1)}})
+	f.capiState()
 	return f
+}
+
+func owner(kind, name, uid string) []any {
+	return []any{object{"kind": kind, "name": name, "uid": uid}}
+}
+
+// crd adds a CRD and installs its type. A CAPI CRD converts through capi-controller-manager.
+func (f *fixture) crd(name, group string) {
+	spec := object{"group": group, "conversion": object{"strategy": "None"}}
+	if group == "cluster.x-k8s.io" {
+		spec["conversion"] = object{"strategy": "Webhook", "webhook": object{"clientConfig": object{
+			"service": object{"namespace": "cattle-capi-system", "name": "capi-webhook-service"}}}}
+	}
+	f.add("customresourcedefinitions", "apiextensions.k8s.io/v1", "CustomResourceDefinition", "", name, object{"spec": spec})
+	f.install(name)
+}
+
+// capiState adds turtles, CAPI and CAPR as Rancher v2.15.3 runs them, with their finalizers and the
+// owner references that the garbage collector follows.
+func (f *fixture) capiState() {
+	for _, r := range []string{"customresourcedefinitions", "namespaces", "serviceaccounts", "clusterroles", "clusterrolebindings",
+		"priorityclasses.scheduling.k8s.io"} {
+		f.install(r)
+	}
+	for _, ns := range []string{"default", "kube-system", "harvester-system", "cattle-system", "fleet-local", "local",
+		"cattle-fleet-system", "cattle-fleet-local-system", bundleDeploymentNamespace, "cattle-capi-system", "cattle-turtles-system",
+		"cattle-global-data", "cattle-global-nt", "cattle-ui-plugin-system", "cattle-provisioning-capi-system",
+		"cattle-local-user-passwords", "cattle-tokens", "cattle-impersonation-system"} {
+		f.add("namespaces", "v1", "Namespace", "", ns, object{})
+	}
+	for name, group := range map[string]string{
+		// CAPI and turtles
+		"clusters.cluster.x-k8s.io": "cluster.x-k8s.io", "machines.cluster.x-k8s.io": "cluster.x-k8s.io",
+		"machinesets.cluster.x-k8s.io": "cluster.x-k8s.io", "capiproviders.turtles-capi.cattle.io": "turtles-capi.cattle.io",
+		"clusterctlconfigs.turtles-capi.cattle.io": "turtles-capi.cattle.io",
+		// CAPR, provisioning and the rest of Rancher
+		"rkecontrolplanes.rke.cattle.io": "rke.cattle.io", "rkebootstraps.rke.cattle.io": "rke.cattle.io",
+		"custommachines.rke.cattle.io": "rke.cattle.io", "rkeclusters.rke.cattle.io": "rke.cattle.io",
+		"etcdsnapshots.rke.cattle.io": "rke.cattle.io", "clusters.provisioning.cattle.io": "provisioning.cattle.io",
+		"clusterregistrationtokens.management.cattle.io": "management.cattle.io", "tokens.management.cattle.io": "management.cattle.io",
+		"apps.catalog.cattle.io": "catalog.cattle.io", "navlinks.ui.cattle.io": "ui.cattle.io",
+		"clusterauthtokens.cluster.cattle.io": "cluster.cattle.io",
+		// kept
+		"users.management.cattle.io": "management.cattle.io", "clusters.management.cattle.io": "management.cattle.io",
+		managedCharts: "management.cattle.io", fleetBundles: "fleet.cattle.io", fleetClusters: "fleet.cattle.io",
+		plans: "upgrade.cattle.io", helmCharts: "helm.cattle.io", "etcdsnapshotfiles.k3s.cattle.io": "k3s.cattle.io",
+		"virtualmachineinstances.kubevirt.io": "kubevirt.io",
+	} {
+		f.crd(name, group)
+	}
+
+	for _, d := range []struct{ namespace, name string }{
+		{"cattle-turtles-system", "rancher-turtles-controller-manager"}, {"cattle-capi-system", "capi-controller-manager"}} {
+		f.add("deployments", "apps/v1", "Deployment", d.namespace, d.name, object{"spec": object{"replicas": float64(1)}})
+		f.add("pods", "v1", "Pod", d.namespace, d.name+"-6d4f", object{
+			"metadata": object{"labels": labels("app", d.name)}, "status": object{"phase": "Running"}})
+	}
+	f.add(helmReleases, "helm/v3", "Release", "cattle-turtles-system", "rancher-turtles", object{"resources": []any{
+		object{"resource": "deployments", "namespace": "cattle-turtles-system", "name": "rancher-turtles-controller-manager"}}})
+	for _, kind := range []string{"validatingwebhookconfigurations", "mutatingwebhookconfigurations"} {
+		f.add(kind, "admissionregistration.k8s.io/v1", "WebhookConfiguration", "", "capi-"+strings.TrimSuffix(kind, "webhookconfigurations")+"-webhook-configuration",
+			object{"metadata": object{"labels": labels("cluster.x-k8s.io/provider", "cluster-api")}})
+	}
+	f.add("clusterroles", "rbac.authorization.k8s.io/v1", "ClusterRole", "", "capi-manager-role", object{
+		"metadata": object{"labels": labels("cluster.x-k8s.io/provider", "cluster-api")}})
+	f.add("capiproviders.turtles-capi.cattle.io", "turtles-capi.cattle.io/v1alpha1", "CAPIProvider", "cattle-turtles-system", "cluster-api", object{
+		"metadata": object{"finalizers": []any{"provider.cluster.x-k8s.io"}}})
+	f.add("clusterctlconfigs.turtles-capi.cattle.io", "turtles-capi.cattle.io/v1alpha1", "ClusterctlConfig", "cattle-turtles-system", "clusterctl-config", object{})
+
+	capiCluster := f.object(nil, "clusters.cluster.x-k8s.io", "fleet-local", "local")
+	mapAt(capiCluster, "metadata")["uid"] = "uid-capi-cluster-local"
+	mapAt(capiCluster, "metadata")["finalizers"] = []any{"cluster.cluster.x-k8s.io"}
+	f.put("clusters.cluster.x-k8s.io", capiCluster)
+	cp := f.object(nil, "rkecontrolplanes.rke.cattle.io", "fleet-local", "local")
+	mapAt(cp, "metadata")["finalizers"] = []any{"wrangler.cattle.io/rke-control-plane-remove"}
+	mapAt(cp, "metadata")["ownerReferences"] = owner("Cluster", "local", "uid-capi-cluster-local")
+	f.put("rkecontrolplanes.rke.cattle.io", cp)
+	f.add("rkeclusters.rke.cattle.io", "rke.cattle.io/v1", "RKECluster", "fleet-local", "local", object{"metadata": object{
+		"uid": "uid-rkecluster-local", "ownerReferences": owner("Cluster", "local", "uid-capi-cluster-local")}})
+	for i, m := range []string{"custom-1", "custom-2", "custom-3", "custom-4"} {
+		machine := f.object(nil, "machines.cluster.x-k8s.io", "fleet-local", m)
+		mapAt(machine, "metadata")["finalizers"] = []any{"machine.cluster.x-k8s.io"}
+		f.put("machines.cluster.x-k8s.io", machine)
+		bootstrap := m + "-bootstrap"
+		f.add("rkebootstraps.rke.cattle.io", "rke.cattle.io/v1", "RKEBootstrap", "fleet-local", bootstrap, object{"metadata": object{
+			"finalizers": []any{"wrangler.cattle.io/rke-bootstrap-etcd-removal"}, "ownerReferences": owner("Machine", m, "uid-"+m)}})
+		f.add("custommachines.rke.cattle.io", "rke.cattle.io/v1", "CustomMachine", "fleet-local", m, object{"metadata": object{
+			"uid": "uid-custommachine-" + m, "finalizers": []any{"wrangler.cattle.io/unmanaged-machine"},
+			"ownerReferences": owner("Machine", m, "uid-"+m)}})
+		plan := f.object(nil, "secrets", "fleet-local", m+"-machine-plan")
+		mapAt(plan, "metadata")["ownerReferences"] = owner("RKEBootstrap", bootstrap, "uid-"+bootstrap)
+		f.put("secrets", plan)
+		f.add("serviceaccounts", "v1", "ServiceAccount", "fleet-local", m+"-machine-bootstrap", object{"metadata": object{
+			"ownerReferences": owner("RKEBootstrap", bootstrap, "uid-"+bootstrap)}})
+		node := f.object(nil, "nodes", "", []string{"node-1", "node-2", "node-3", "witness"}[i])
+		mapAt(node, "metadata")["finalizers"] = []any{"wrangler.cattle.io/managed-etcd-controller", "wrangler.cattle.io/node-remove-controller"}
+		mapAt(mapAt(node, "metadata"), "annotations")["cluster.x-k8s.io/machine"] = m
+		f.put("nodes", node)
+	}
+	f.add("clusters.provisioning.cattle.io", "provisioning.cattle.io/v1", "Cluster", "fleet-local", "local", object{"metadata": object{
+		"uid":        "uid-provisioning-cluster-local",
+		"finalizers": []any{"wrangler.cattle.io/provisioning-cluster-remove", "wrangler.cattle.io/rke-cluster-remove"}}})
+	f.add("secrets", "v1", "Secret", "fleet-local", "local-kubeconfig", object{"metadata": object{
+		"ownerReferences": owner("Cluster", "local", "uid-provisioning-cluster-local")}})
+	f.add("clusterregistrationtokens.management.cattle.io", "management.cattle.io/v3", "ClusterRegistrationToken", "local", "default-token", object{
+		"metadata": object{"finalizers": []any{"wrangler.cattle.io/cluster-registration-token-cleanup"}}})
+	mgmt := f.object(nil, "clusters.management.cattle.io", "", "local")
+	mapAt(mgmt, "metadata")["uid"] = "uid-mgmt-cluster-local"
+	mapAt(mgmt, "metadata")["finalizers"] = []any{"wrangler.cattle.io/mgmt-cluster-remove", "controller.cattle.io/cluster-agent-controller-cleanup"}
+	f.put("clusters.management.cattle.io", mgmt)
 }
 
 // systemHelmCharts are the HelmCharts that a fresh install of the target version applies.
@@ -866,10 +983,16 @@ func TestMainOrdersTheMigration(t *testing.T) {
 			assert.Contains(t, c.Args, "--no-hooks", "nothing uninstalls with hooks")
 		}
 		if c.Verb == "delete" {
-			assert.NotContains(t, []string{"clusters.provisioning.cattle.io", managedCharts, "bundles.fleet.cattle.io", "namespaces"},
-				c.Resource, "%s %s/%s", c.Verb, c.Namespace, c.Name)
+			assert.NotContains(t, []string{managedCharts, fleetBundles, fleetClusters, "nodes"}, c.Resource, "%s %s/%s", c.Verb, c.Namespace, c.Name)
 		}
 	}
+	// The provisioning Cluster goes only once fleet manages fleet-local/local without it, and
+	// Rancher, whose handler would uninstall the harvester release with it, has stopped.
+	provisioning := index(changes, func(c mutation) bool { return c.Verb == "delete" && c.Resource == "clusters.provisioning.cattle.io" })
+	fleet := index(changes, isWrite(helmCharts, "kube-system", "fleet"))
+	require.GreaterOrEqual(t, provisioning, 0)
+	assert.Less(t, scale, provisioning)
+	assert.Less(t, fleet, provisioning)
 }
 
 // essentials is what a migration must leave the same however often it crashed: every object,
@@ -1355,4 +1478,165 @@ func TestAdoptChartsMovesHelmChartsToThisRelease(t *testing.T) {
 		assert.Equal(t, "patch", c.Verb)
 		assert.Contains(t, c.Args, "merge")
 	}
+}
+
+// beforeRemoveCAPI brings a Rancher cluster to the state that the migration leaves before it removes CAPI.
+func beforeRemoveCAPI(t *testing.T, f *fixture) {
+	t.Helper()
+	beforeAdopt(t, f)
+	f.mustRun(t, repoValues+"migrate_rancher_freeze_capi; migrate_rancher_adopt_charts")
+}
+
+func TestRemoveCAPIRemovesTurtlesCAPIAndCAPR(t *testing.T) {
+	f := rancherCluster(t)
+	beforeRemoveCAPI(t, f)
+	nodes := map[string]any{}
+	for _, n := range []string{"node-1", "node-2", "node-3", "witness"} {
+		nodes[n] = mapAt(f.object(t, "nodes", "", n), "metadata")["uid"]
+	}
+	tokenState := f.object(t, "secrets", "fleet-local", "local-rke-state")
+	start := len(f.changes(t))
+
+	out := f.mustRun(t, repoValues+"migrate_rancher_remove_capi")
+
+	for _, gone := range []struct{ resource, namespace, name string }{
+		{"deployments", "cattle-turtles-system", "rancher-turtles-controller-manager"},
+		{"deployments", "cattle-capi-system", "capi-controller-manager"},
+		{"pods", "cattle-capi-system", "capi-controller-manager-6d4f"},
+		{helmReleases, "cattle-turtles-system", "rancher-turtles"},
+		{"validatingwebhookconfigurations", "", "capi-validating-webhook-configuration"},
+		{"mutatingwebhookconfigurations", "", "capi-mutating-webhook-configuration"},
+		{"clusterroles", "", "capi-manager-role"},
+		{"namespaces", "", "cattle-capi-system"},
+		{"namespaces", "", "cattle-turtles-system"},
+		{"clusters.provisioning.cattle.io", "fleet-local", "local"},
+		{"rkecontrolplanes.rke.cattle.io", "fleet-local", "local"},
+		{"rkeclusters.rke.cattle.io", "fleet-local", "local"},
+		{"rkebootstraps.rke.cattle.io", "fleet-local", "custom-1-bootstrap"},
+		{"custommachines.rke.cattle.io", "fleet-local", "custom-4"},
+		{"clusterregistrationtokens.management.cattle.io", "local", "default-token"},
+		// The garbage collector took what Rancher made for them.
+		{"secrets", "fleet-local", "custom-2-machine-plan"},
+		{"serviceaccounts", "fleet-local", "custom-3-machine-bootstrap"},
+		{"secrets", "fleet-local", "local-kubeconfig"},
+	} {
+		assert.False(t, f.exists(gone.resource, gone.namespace, gone.name), "%s %s/%s remains", gone.resource, gone.namespace, gone.name)
+	}
+	for _, crd := range []string{"clusters.cluster.x-k8s.io", "machines.cluster.x-k8s.io", "machinesets.cluster.x-k8s.io",
+		"capiproviders.turtles-capi.cattle.io", "clusterctlconfigs.turtles-capi.cattle.io"} {
+		assert.False(t, f.exists("customresourcedefinitions", "", crd), crd)
+		assert.False(t, f.installed(crd), crd)
+	}
+	// What the cluster needs stays: the nodes, the cluster token's source, the management Cluster
+	// without Rancher's finalizers, fleet, and RKE2's own finalizer on each node.
+	for n, uid := range nodes {
+		node := f.object(t, "nodes", "", n)
+		assert.Equal(t, uid, mapAt(node, "metadata")["uid"], n)
+		assert.Equal(t, []any{"wrangler.cattle.io/managed-etcd-controller"}, mapAt(node, "metadata")["finalizers"], n)
+		assert.NotContains(t, mapAt(mapAt(node, "metadata"), "annotations"), "etcd.rke2.cattle.io/remove", n)
+	}
+	assert.Equal(t, mapAt(tokenState, "data"), mapAt(f.object(t, "secrets", "fleet-local", "local-rke-state"), "data"))
+	assert.Empty(t, finalizers(f.object(t, "clusters.management.cattle.io", "", "local")))
+	assert.True(t, f.exists(fleetClusters, "fleet-local", "local"))
+	assert.True(t, f.exists(fleetBundles, "fleet-local", "mcc-harvester"))
+	assert.True(t, f.installed("rkecontrolplanes.rke.cattle.io"), "CAPR's CRDs go with the other Rancher CRDs later")
+	assert.Contains(t, out, "the garbage collector deletes secrets fleet-local/custom-1-machine-plan (allowed)")
+	assert.Contains(t, out, "the nodes and the etcd members are unchanged")
+
+	changes := f.changesSince(t, start)
+	at := func(match func(mutation) bool) int { return index(changes, match) }
+	scaleTurtles := at(func(c mutation) bool { return c.Verb == "scale" && c.Name == "rancher-turtles-controller-manager" })
+	scaleCAPI := at(func(c mutation) bool { return c.Verb == "scale" && c.Name == "capi-controller-manager" })
+	webhook := at(func(c mutation) bool { return c.Verb == "delete" && c.Resource == "validatingwebhookconfigurations" })
+	capiCluster := at(func(c mutation) bool { return c.Verb == "delete" && c.Resource == "clusters.cluster.x-k8s.io" })
+	provisioning := at(func(c mutation) bool { return c.Verb == "delete" && c.Resource == "clusters.provisioning.cattle.io" })
+	require.True(t, scaleTurtles >= 0 && scaleCAPI >= 0 && webhook >= 0 && capiCluster >= 0 && provisioning >= 0)
+	assert.Less(t, scaleTurtles, scaleCAPI, "turtles would scale CAPI back up")
+	assert.Less(t, scaleCAPI, webhook)
+	assert.Less(t, webhook, capiCluster)
+	assert.Less(t, capiCluster, provisioning)
+	for _, c := range changes {
+		if c.Verb == "delete" && (c.Resource == "clusters.cluster.x-k8s.io" || c.Resource == "machines.cluster.x-k8s.io") {
+			assert.Contains(t, c.Args, "--cascade=orphan", "%s %s", c.Resource, c.Name)
+		}
+		if c.Tool == "helm" {
+			assert.Contains(t, c.Args, "--no-hooks")
+		}
+		assert.NotContains(t, []string{managedCharts, fleetBundles, fleetClusters, "nodes/delete"}, c.Resource)
+		if c.Resource == "nodes" {
+			assert.Equal(t, "patch", c.Verb)
+		}
+	}
+
+	before := len(f.changes(t))
+	f.mustRun(t, repoValues+"migrate_rancher_remove_capi")
+	assert.Empty(t, f.changesSince(t, before), "a rerun finds everything removed")
+}
+
+func TestRemoveCAPIWaitsForFleetToLeaveTheOldKubeconfig(t *testing.T) {
+	f := rancherCluster(t)
+	beforeAdopt(t, f)
+	before := len(f.changes(t))
+
+	out, err := f.script(t, repoValues+"migrate_rancher_remove_capi")
+
+	require.Error(t, err)
+	assert.Contains(t, out, "fleet still reaches the local cluster through local-kubeconfig")
+	assert.Empty(t, f.changesSince(t, before))
+}
+
+func TestRemoveCAPIKeepsWhatTheClusterNeeds(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		break_ func(t *testing.T, f *fixture)
+		needed string
+	}{
+		{"the cluster token's source", func(t *testing.T, f *fixture) {
+			s := f.object(t, "secrets", "fleet-local", "local-rke-state")
+			mapAt(s, "metadata")["ownerReferences"] = owner("RKEControlPlane", "local", "uid-local")
+			f.put("secrets", s)
+		}, "secrets fleet-local/local-rke-state"},
+		{"a namespace with VMs", func(t *testing.T, f *fixture) {
+			f.add("namespaces", "v1", "Namespace", "", "vms", object{"metadata": object{
+				"ownerReferences": owner("Cluster", "local", "uid-provisioning-cluster-local")}})
+		}, "namespaces vms"},
+		{"the fleet Cluster", func(t *testing.T, f *fixture) {
+			c := f.object(t, fleetClusters, "fleet-local", "local")
+			mapAt(c, "metadata")["ownerReferences"] = owner("Cluster", "local", "uid-provisioning-cluster-local")
+			f.put(fleetClusters, c)
+		}, fleetClusters + " fleet-local/local"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := rancherCluster(t)
+			beforeRemoveCAPI(t, f)
+			tc.break_(t, f)
+			before := len(f.changes(t))
+
+			out, err := f.script(t, repoValues+"migrate_rancher_remove_capi")
+
+			require.Error(t, err)
+			assert.Contains(t, out, "deleting the CAPR objects would delete what the cluster needs: "+tc.needed)
+			assert.Empty(t, f.changesSince(t, before))
+		})
+	}
+}
+
+func TestRemoveCAPIFailsWhenTheNodesChanged(t *testing.T) {
+	f := rancherCluster(t)
+	beforeRemoveCAPI(t, f)
+	// The baseline says node-2 was cordoned, and now it is not.
+	f.mustRun(t, `record_set capiRemovalBaseline "$(node_state | sed 's|^node/node-2/unschedulable\tfalse|node/node-2/unschedulable\ttrue|')"`)
+
+	out, err := f.script(t, repoValues+"migrate_rancher_remove_capi")
+
+	require.Error(t, err)
+	assert.Contains(t, out, "CAPI removal: node/node-2/unschedulable is false, it was true")
+}
+
+func TestRemoveCAPIWithoutRancher(t *testing.T) {
+	f := harvesterCluster(t)
+
+	f.mustRun(t, repoValues+"migrate_rancher_remove_capi")
+
+	assert.Empty(t, f.changes(t))
 }
