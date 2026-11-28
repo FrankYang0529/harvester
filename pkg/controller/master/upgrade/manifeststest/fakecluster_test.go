@@ -648,6 +648,7 @@ func (c *fakeCluster) fleet(chart object) {
 	}
 	enabled := false
 	if spec["version"] == c.flagValue("target-chart-version") {
+		c.ingressCertificate()
 		enabled = true
 		if v, ok := mapAt(mapAt(spec, "values"), "ingress")["enabled"].(bool); ok {
 			enabled = v
@@ -661,6 +662,24 @@ func (c *fakeCluster) fleet(chart object) {
 		"apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
 		"metadata": object{"name": "harvester", "namespace": "harvester-system"},
 	})
+}
+
+// ingressCertificate plays the ingress certificate controller of the target version's Harvester,
+// which issues tls-harvester-ingress from tls-harvester-ingress-ca and creates that CA when it is
+// missing. The flag no-ingress-certificate stops it.
+func (c *fakeCluster) ingressCertificate() {
+	if c.flag("no-ingress-certificate") {
+		return
+	}
+	if _, ok := c.get("secrets", "cattle-system", "tls-harvester-ingress-ca"); !ok {
+		c.put("secrets", object{"apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/tls",
+			"metadata": object{"name": "tls-harvester-ingress-ca", "namespace": "cattle-system"},
+			"data":     object{"tls.crt": base64.StdEncoding.EncodeToString([]byte("harvester CA")), "tls.key": "a2V5"}})
+	}
+	if _, ok := c.get("secrets", "cattle-system", "tls-harvester-ingress"); !ok {
+		c.put("secrets", object{"apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/tls",
+			"metadata": object{"name": "tls-harvester-ingress", "namespace": "cattle-system"}})
+	}
 }
 
 // suc runs a Plan on every node it selects that has not run this hash yet, unless the flag
@@ -813,11 +832,16 @@ func (c *fakeCluster) curl(args []string) int {
 		if ok {
 			served = str(mapAt(mapAt(store, "spec"), "defaultCertificate")["secretName"])
 		}
+		// Without the Secret, traefik serves its own self-signed certificate.
+		_, leaf := c.get("secrets", "cattle-system", served)
 		issuers := map[string]string{"tls-rancher-internal": "tls-rancher-internal-ca", "tls-harvester-ingress": "tls-harvester-ingress-ca"}
 		ca, _ := c.get("secrets", "cattle-system", issuers[served])
+		if !leaf {
+			ca = nil
+		}
 		want, _ := base64.StdEncoding.DecodeString(str(mapAt(ca, "data")["tls.crt"]))
 		got, err := os.ReadFile(caFile)
-		if err != nil || len(want) == 0 || string(got) != string(want) {
+		if err != nil || len(want) == 0 || strings.TrimSpace(string(got)) != strings.TrimSpace(string(want)) {
 			fmt.Print(strings.ReplaceAll(writeOut, "%{http_code}", "000"))
 			return 60
 		}

@@ -983,6 +983,8 @@ main() {
   wait_for_fleet_bundles 9
   # ingress will be swapped during the pre drain stage but we can apply traefik default config here
   patch_rke2_traefik_config
+  # Every ManagedChart change is done while Rancher's managedchart controller still runs.
+  migrate_rancher_cut_over_ui
 }
 
 # Run only when executed, so that tests can source this file.

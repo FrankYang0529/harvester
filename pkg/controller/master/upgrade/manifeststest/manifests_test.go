@@ -274,6 +274,7 @@ func rancherCluster(t *testing.T) *fixture {
 		"type": "kubernetes.io/tls",
 		"data": object{"tls.crt": b64("-----BEGIN CERTIFICATE-----\nrancher CA\n-----END CERTIFICATE-----\n"), "tls.key": b64("rancher CA key")},
 	})
+	f.add("secrets", "v1", "Secret", "cattle-system", "tls-rancher-internal", object{"type": "kubernetes.io/tls"})
 	f.add("clusters.management.cattle.io", "management.cattle.io/v3", "Cluster", "", "local", object{"status": object{"provider": "rke2"}})
 	f.add("ingresses", "networking.k8s.io/v1", "Ingress", "cattle-system", "rancher-expose", object{"spec": object{"ingressClassName": "traefik"}})
 	f.add("apiservices", "apiregistration.k8s.io/v1", "APIService", "", "v1.ext.cattle.io", object{})
@@ -764,4 +765,75 @@ func TestMainCopiesAndFreezesBeforeTheChartSwitch(t *testing.T) {
 	var body object
 	require.NoError(t, json.Unmarshal(changes[sw].Body, &body))
 	assert.Equal(t, false, mapAt(mapAt(mapAt(body, "spec"), "values"), "ingress")["enabled"])
+}
+
+// beforeCutOver brings a Rancher cluster to the state that the migration leaves before the UI cut-over: the
+// copies are made and the harvester chart runs the target version.
+func beforeCutOver(t *testing.T, f *fixture) {
+	t.Helper()
+	f.mustRun(t, repoValues+"migrate_rancher_copy_data; upgrade_harvester")
+}
+
+func TestCutOverMovesTheUIToHarvester(t *testing.T) {
+	f := rancherCluster(t)
+	beforeCutOver(t, f)
+	start := len(f.changes(t))
+
+	out := f.mustRun(t, repoValues+"migrate_rancher_cut_over_ui")
+
+	assert.True(t, f.exists("ingresses", "harvester-system", "harvester"))
+	assert.False(t, f.exists("ingresses", "cattle-system", "rancher-expose"))
+	assert.Equal(t, true, mapAt(mapAt(mapAt(f.object(t, managedCharts, "fleet-local", "harvester"), "spec"), "values"), "ingress")["enabled"])
+	assert.Equal(t, "tls-harvester-ingress", mapAt(mapAt(f.object(t, tlsStores, "cattle-system", "default"), "spec"), "defaultCertificate")["secretName"])
+	assert.Contains(t, out, "https://"+vip+" answers 200 for /dashboard/ and 401 for an anonymous API call")
+
+	changes := f.changesSince(t, start)
+	ingressOn := index(changes, isWrite(managedCharts, "fleet-local", "harvester"))
+	exposeGone := index(changes, func(c mutation) bool { return c.Verb == "delete" && c.Name == "rancher-expose" })
+	tlsSwitch := index(changes, isWrite("settings.harvesterhci.io", "", "ssl-certificates"))
+	require.GreaterOrEqual(t, ingressOn, 0)
+	assert.Less(t, ingressOn, exposeGone, "the harvester Ingress exists before rancher-expose goes")
+	assert.Less(t, exposeGone, tlsSwitch)
+
+	// A rerun finds the UI moved, and a rerun of the chart switch leaves the Ingress on.
+	before := len(f.changes(t))
+	f.mustRun(t, repoValues+"migrate_rancher_cut_over_ui")
+	assert.Empty(t, f.changesSince(t, before))
+	f.mustRun(t, repoValues+"upgrade_harvester; migrate_rancher_cut_over_ui")
+	assert.Equal(t, true, mapAt(mapAt(mapAt(f.object(t, managedCharts, "fleet-local", "harvester"), "spec"), "values"), "ingress")["enabled"])
+	assert.True(t, f.exists("ingresses", "harvester-system", "harvester"))
+}
+
+func TestCutOverKeepsTheUsersCertificate(t *testing.T) {
+	f := rancherCluster(t)
+	s := f.object(t, "settings.harvesterhci.io", "", "ssl-certificates")
+	s["value"] = `{"publicCertificate":"user cert","privateKey":"user key","ca":""}`
+	f.put("settings.harvesterhci.io", s)
+	beforeCutOver(t, f)
+
+	f.mustRun(t, repoValues+"migrate_rancher_cut_over_ui")
+
+	assert.Equal(t, "tls-ingress", mapAt(mapAt(f.object(t, tlsStores, "cattle-system", "default"), "spec"), "defaultCertificate")["secretName"])
+}
+
+func TestCutOverFailsWhenTheCertificateDoesNotChainToTheCopiedCA(t *testing.T) {
+	f := rancherCluster(t)
+	beforeCutOver(t, f)
+	// Harvester has not issued its certificate, so traefik serves its own.
+	f.setFlag("no-ingress-certificate", "")
+	f.remove("secrets", "cattle-system", "tls-harvester-ingress")
+
+	out, err := f.script(t, repoValues+"MIGRATION_POLL_SECONDS=100; migrate_rancher_cut_over_ui")
+
+	require.Error(t, err)
+	assert.Contains(t, out, "answers 000 for /dashboard/")
+	assert.Contains(t, out, "gave up after 300s waiting for Harvester to serve the UI")
+}
+
+func TestCutOverWithoutRancher(t *testing.T) {
+	f := harvesterCluster(t)
+
+	f.mustRun(t, repoValues+"migrate_rancher_cut_over_ui")
+
+	assert.Empty(t, f.changes(t))
 }

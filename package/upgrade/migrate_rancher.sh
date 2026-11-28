@@ -481,3 +481,96 @@ migrate_rancher_freeze_capi() {
   done
   migration_log "CAPI and CAPR are frozen"
 }
+
+# The TLSStore default that Harvester's setting controller applies: Harvester's own certificate,
+# unless the user set one in ssl-certificates.
+ingress_tls_secret() {
+  local setting
+  setting=$(kube_get settings.harvesterhci.io "" ssl-certificates) || exit 1
+  jq -r '(if (.value // "") != "" then .value else (.default // "") end) as $v
+    | if $v == "" then "tls-harvester-ingress"
+      else ($v | fromjson) as $c
+        | if (($c.ca // "") + ($c.publicCertificate // "") + ($c.privateKey // "")) == "" then "tls-harvester-ingress" else "tls-ingress" end
+      end' <<<"${setting:-null}"
+}
+
+# wait_for TIMEOUT DESCRIPTION COMMAND... retries COMMAND until it succeeds, for up to TIMEOUT seconds.
+wait_for() {
+  local timeout=$1 description=$2 waited=0
+  shift 2
+  until "$@"; do
+    [ "$waited" -lt "$timeout" ] || migration_fail "gave up after ${timeout}s waiting for $description"
+    migration_log "waiting for $description"
+    sleep "$MIGRATION_POLL_SECONDS"
+    waited=$((waited + MIGRATION_POLL_SECONDS))
+  done
+}
+
+harvester_ingress_exists() {
+  local ingress
+  ingress=$(kube_get ingresses harvester-system harvester) || exit 1
+  [ -n "$ingress" ]
+}
+
+tls_store_serves() {
+  local store
+  store=$(kube_get tlsstores.traefik.io cattle-system default) || exit 1
+  [ "$(jq -r '.spec.defaultCertificate.secretName // ""' <<<"${store:-null}")" = "$1" ]
+}
+
+# harvester_serves_ui CURL-TLS-ARGS... checks the VIP as a browser would: the dashboard loads and
+# an anonymous API call gets 401, over TLS that the arguments verify.
+harvester_serves_ui() {
+  local dashboard api
+  dashboard=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$@" "https://$HARVESTER_VIP/dashboard/" || true)
+  api=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$@" "https://$HARVESTER_VIP/v1/harvester/harvesterhci.io.settings" || true)
+  migration_log "https://$HARVESTER_VIP answers $dashboard for /dashboard/ and $api for an anonymous API call"
+  [ "$dashboard" = 200 ] && [ "$api" = 401 ]
+}
+
+# Move the UI from Rancher to Harvester in one step. The harvester chart's Ingress comes up
+# before rancher-expose goes, so traefik never lacks a route for the UI. Then traefik serves
+# Harvester's certificate, which the copied CA signs.
+migrate_rancher_cut_over_ui() {
+  local chart pre_generation patch secret ca ca_file="" tls=(-k)
+  embedded_rancher_present || return 0
+
+  # admin may have changed the password in Rancher's UI while the upgrade ran.
+  copy_admin_credential
+
+  chart=$(kube_get managedcharts.management.cattle.io fleet-local harvester) || exit 1
+  if [ "$(jq -r '.spec.values.ingress.enabled' <<<"$chart")" = false ] || ! harvester_ingress_exists; then
+    pre_generation=$(jq -r '.status.observedGeneration' <<<"$chart")
+    patch=$(mktemp --suffix=.yaml)
+    printf 'spec:\n  values:\n    ingress:\n      enabled: true\n' >"$patch"
+    update_managedchart_patch_file_annotations "$patch" "$REPO_HARVESTER_CHART_VERSION"
+    update_managedchart_patch_file_unpause "$patch"
+    update_managedchart_patch_file_timeoutseconds "$patch" fleet-local harvester
+    kubectl patch managedcharts.management.cattle.io harvester -n fleet-local --patch-file "$patch" --type merge
+    rm -f "$patch"
+    wait_managed_chart fleet-local harvester "$REPO_HARVESTER_CHART_VERSION" "$pre_generation" ready
+  fi
+  wait_for 300 "Ingress harvester-system/harvester" harvester_ingress_exists
+  kubectl delete ingresses rancher-expose -n cattle-system --ignore-not-found
+
+  # A new value of upgrade-patched makes Harvester's setting controller apply the TLSStore again.
+  secret=$(ingress_tls_secret) || migration_fail "cannot read the ssl-certificates Setting"
+  if ! tls_store_serves "$secret"; then
+    kubectl patch settings.harvesterhci.io ssl-certificates --type merge \
+      -p "{\"metadata\":{\"annotations\":{\"harvesterhci.io/upgrade-patched\":\"$HARVESTER_UPGRADE_NAME-$(date +%s)\"}}}"
+    wait_for 300 "TLSStore cattle-system/default to serve $secret" tls_store_serves "$secret"
+  fi
+
+  detect_harvester_vip
+  [ -n "$HARVESTER_VIP" ] || migration_fail "cannot find the VIP"
+  # The certificate must chain to the copied CA, unless it is the user's own.
+  if [ "$secret" = tls-harvester-ingress ]; then
+    ca=$(kube_get secrets cattle-system tls-harvester-ingress-ca) || exit 1
+    ca_file=$(mktemp --suffix=.crt)
+    jq -j '.data["tls.crt"] | @base64d' <<<"$ca" >"$ca_file"
+    tls=(--cacert "$ca_file")
+  fi
+  wait_for 300 "Harvester to serve the UI at https://$HARVESTER_VIP" harvester_serves_ui "${tls[@]}"
+  [ -z "$ca_file" ] || rm -f "$ca_file"
+  migration_log "Harvester serves the UI at https://$HARVESTER_VIP/dashboard/"
+}
