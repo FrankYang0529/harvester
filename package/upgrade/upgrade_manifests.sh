@@ -985,6 +985,7 @@ main() {
   patch_rke2_traefik_config
   # Every ManagedChart change is done while Rancher's managedchart controller still runs.
   migrate_rancher_cut_over_ui
+  migrate_rancher_stop_rancher
 }
 
 # Run only when executed, so that tests can source this file.

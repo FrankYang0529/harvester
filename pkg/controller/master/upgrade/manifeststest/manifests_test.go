@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -738,7 +739,7 @@ func TestChartSwitchWithoutRancherKeepsTheIngress(t *testing.T) {
 	}
 }
 
-func TestMainCopiesAndFreezesBeforeTheChartSwitch(t *testing.T) {
+func TestMainOrdersTheMigration(t *testing.T) {
 	f := rancherCluster(t)
 
 	f.mustRun(t, mainSteps+"main")
@@ -765,6 +766,86 @@ func TestMainCopiesAndFreezesBeforeTheChartSwitch(t *testing.T) {
 	var body object
 	require.NoError(t, json.Unmarshal(changes[sw].Body, &body))
 	assert.Equal(t, false, mapAt(mapAt(mapAt(body, "spec"), "values"), "ingress")["enabled"])
+
+	// Rancher stops last: after every ManagedChart change, which only its controller delivers, and
+	// after Harvester serves the UI.
+	scale := index(changes, func(c mutation) bool { return c.Verb == "scale" && c.Name == "rancher" })
+	require.GreaterOrEqual(t, scale, 0)
+	for i, c := range changes {
+		if c.Resource == managedCharts || c.Tool == "step" || c.Name == "rancher-expose" {
+			assert.Less(t, i, scale, "%s %s %s/%s comes before Rancher stops", c.Tool, c.Verb, c.Namespace, c.Name)
+		}
+	}
+	for _, c := range changes {
+		if c.Tool == "helm" {
+			assert.Contains(t, c.Args, "--no-hooks", "nothing uninstalls with hooks")
+		}
+		if c.Verb == "delete" {
+			assert.NotContains(t, []string{"clusters.provisioning.cattle.io", managedCharts, "bundles.fleet.cattle.io", "namespaces"},
+				c.Resource, "%s %s/%s", c.Verb, c.Namespace, c.Name)
+		}
+	}
+}
+
+// essentials is what a migration must leave the same however often it crashed: every object,
+// without the annotations that record when an upgrade step ran, and the actions on nodes.
+func (f *fixture) essentials(t *testing.T) object {
+	t.Helper()
+	all := object{}
+	root := filepath.Join(f.dir, "objects")
+	require.NoError(t, filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return err
+		}
+		b, err := os.ReadFile(path)
+		require.NoError(t, err)
+		obj := object{}
+		require.NoError(t, json.Unmarshal(b, &obj))
+		meta := mapAt(obj, "metadata")
+		delete(meta, "generation")
+		annotations := mapAt(meta, "annotations")
+		delete(annotations, "upgrade.harvesterhci.io/last-upgrade-time")
+		delete(annotations, "harvesterhci.io/upgrade-patched")
+		if strings.Contains(path, managedCharts) {
+			delete(mapAt(obj, "spec"), "timeoutSeconds")
+			delete(obj, "status")
+		}
+		rel, _ := filepath.Rel(root, path)
+		all[rel] = obj
+		return nil
+	}))
+	actions := map[string]bool{}
+	for _, a := range f.nodeActions(t) {
+		actions[a] = true
+	}
+	all["node actions"] = actions
+	return all
+}
+
+func TestMainConvergesAfterACrashAtAnyChange(t *testing.T) {
+	clean := rancherCluster(t)
+	clean.mustRun(t, mainSteps+"main")
+	want := clean.essentials(t)
+	total := 0
+	for _, c := range clean.changes(t) {
+		if c.Tool != "step" {
+			total++
+		}
+	}
+	require.Greater(t, total, 20)
+	t.Logf("crashing the Job at each of its %d changes", total)
+
+	for n := 1; n <= total; n++ {
+		f := rancherCluster(t)
+		require.NoError(t, os.WriteFile(filepath.Join(f.dir, "fail-at"), []byte(strconv.Itoa(n)), 0o644))
+		out, err := f.script(t, mainSteps+"main")
+		require.Error(t, err, "change %d did not stop the Job:\n%s", n, out)
+
+		// The Job runs again.
+		require.NoError(t, os.Remove(filepath.Join(f.dir, "fail-at")))
+		f.mustRun(t, mainSteps+"main")
+		assert.Equal(t, want, f.essentials(t), "after a crash at change %d", n)
+	}
 }
 
 // beforeCutOver brings a Rancher cluster to the state that the migration leaves before the UI cut-over: the
@@ -834,6 +915,103 @@ func TestCutOverWithoutRancher(t *testing.T) {
 	f := harvesterCluster(t)
 
 	f.mustRun(t, repoValues+"migrate_rancher_cut_over_ui")
+
+	assert.Empty(t, f.changes(t))
+}
+
+// beforeStop brings a Rancher cluster to the state that the migration leaves before it stops Rancher.
+func beforeStop(t *testing.T, f *fixture) {
+	t.Helper()
+	f.mustRun(t, repoValues+"migrate_rancher_preflight; migrate_rancher_copy_data; upgrade_harvester; migrate_rancher_cut_over_ui")
+}
+
+func TestStopRancherStopsRancherAndTheNodeAgents(t *testing.T) {
+	f := rancherCluster(t)
+	beforeStop(t, f)
+	start := len(f.changes(t))
+
+	f.mustRun(t, repoValues+"migrate_rancher_stop_rancher")
+
+	assert.Equal(t, float64(0), mapAt(f.object(t, "deployments", "cattle-system", "rancher"), "spec")["replicas"])
+	assert.False(t, f.exists("pods", "cattle-system", "rancher-7d9f-a"))
+	for _, gone := range []struct{ resource, namespace, name string }{
+		{"apiservices", "", "v1.ext.cattle.io"},
+		{"services", "cattle-system", "imperative-api-extension"},
+		{"services", "cattle-system", "rancher"},
+		{"services", "cattle-system", "rancher-internal"},
+		{plans, "cattle-system", "system-agent-upgrader"},
+		{plans, "cattle-system", "system-agent-upgrader-windows"},
+		{plans, "cattle-system", "harvester-disable-system-agent"},
+		{"secrets", "cattle-system", "stv-aggregation"},
+		{helmReleases, "cattle-system", "rancher-webhook"},
+		{"validatingwebhookconfigurations", "", "rancher.cattle.io"},
+		{"mutatingwebhookconfigurations", "", "rancher.cattle.io"},
+	} {
+		assert.False(t, f.exists(gone.resource, gone.namespace, gone.name), "%s %s/%s remains", gone.resource, gone.namespace, gone.name)
+	}
+	// What Harvester needs stays.
+	assert.True(t, f.exists("deployments", "cattle-system", "rancher"), "the rancher release goes later, without hooks")
+	assert.True(t, f.exists("secrets", "cattle-system", "tls-rancher-internal-ca"))
+
+	actions := f.nodeActions(t)
+	for _, n := range []string{"node-1", "node-2", "node-3", "witness"} {
+		assert.Contains(t, actions, "harvester-disable-system-agent ran on "+n)
+	}
+	assert.NotContains(t, strings.Join(actions, "\n"), "helm ran the hooks")
+
+	changes := f.changesSince(t, start)
+	scale := index(changes, func(c mutation) bool { return c.Verb == "scale" && c.Name == "rancher" })
+	require.GreaterOrEqual(t, scale, 0)
+	require.Less(t, scale+1, len(changes))
+	assert.Equal(t, "delete apiservices v1.ext.cattle.io", changes[scale+1].Verb+" "+changes[scale+1].Resource+" "+changes[scale+1].Name,
+		"the ext APIService goes right after Rancher stops")
+	uninstall := index(changes, func(c mutation) bool { return c.Tool == "helm" })
+	webhook := index(changes, isWrite("validatingwebhookconfigurations", "", "rancher.cattle.io"))
+	vwc := index(changes, func(c mutation) bool { return c.Verb == "delete" && c.Resource == "validatingwebhookconfigurations" })
+	assert.Less(t, scale, uninstall, "systemcharts would reinstall rancher-webhook while Rancher runs")
+	assert.Less(t, uninstall, vwc)
+	assert.Equal(t, -1, webhook)
+
+	// A rerun applies and removes the agent Plan again, which runs on no node.
+	before := len(f.changes(t))
+	f.mustRun(t, repoValues+"migrate_rancher_stop_rancher")
+	for _, c := range f.changesSince(t, before) {
+		assert.Equal(t, plans+"/harvester-disable-system-agent", c.Resource+"/"+c.Name)
+	}
+	assert.Equal(t, actions, f.nodeActions(t))
+}
+
+func TestStopRancherKeepsWhatAnExternalRancherNeeds(t *testing.T) {
+	f := rancherCluster(t)
+	f.add("deployments", "apps/v1", "Deployment", "cattle-system", "cattle-cluster-agent", object{})
+	s := f.object(t, "secrets", "cattle-system", "stv-aggregation")
+	s["data"] = object{"url": b64("https://rancher.example.com/v3/connect"), "token": b64("stv-cluster-token")}
+	f.put("secrets", s)
+	beforeStop(t, f)
+
+	f.mustRun(t, repoValues+"migrate_rancher_stop_rancher")
+
+	assert.Equal(t, s["data"], mapAt(f.object(t, "secrets", "cattle-system", "stv-aggregation"), "data"))
+	assert.False(t, f.exists("services", "cattle-system", "rancher"), "cattle-cluster-agent takes over once Service rancher is gone")
+	assert.True(t, f.exists("deployments", "cattle-system", "cattle-cluster-agent"))
+}
+
+func TestStopRancherWaitsForTheUIToMove(t *testing.T) {
+	f := rancherCluster(t)
+	f.mustRun(t, repoValues+"migrate_rancher_preflight; migrate_rancher_copy_data; upgrade_harvester")
+	before := len(f.changes(t))
+
+	out, err := f.script(t, repoValues+"migrate_rancher_stop_rancher")
+
+	require.Error(t, err)
+	assert.Contains(t, out, "Rancher still serves the UI")
+	assert.Empty(t, f.changesSince(t, before))
+}
+
+func TestStopRancherWithoutRancher(t *testing.T) {
+	f := harvesterCluster(t)
+
+	f.mustRun(t, repoValues+"migrate_rancher_stop_rancher")
 
 	assert.Empty(t, f.changes(t))
 }

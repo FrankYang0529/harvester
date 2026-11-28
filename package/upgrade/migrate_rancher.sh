@@ -574,3 +574,100 @@ migrate_rancher_cut_over_ui() {
   [ -z "$ca_file" ] || rm -f "$ca_file"
   migration_log "Harvester serves the UI at https://$HARVESTER_VIP/dashboard/"
 }
+
+SYSTEM_AGENT_PLAN=harvester-disable-system-agent
+
+# The steps that disable rancher-system-agent on a node, for a Plan. They keep
+# /var/lib/rancher/agent/images, which the RKE2 upgrade reads, and fail when the agent still runs
+# or RKE2 restarted. The pgrep pattern does not match the script's own command line.
+DISABLE_SYSTEM_AGENT_SCRIPT='
+rke2_started() { systemctl show -p ActiveEnterTimestamp --value rke2-server rke2-agent; }
+before=$(rke2_started)
+i=0
+while [ -e /var/lib/rancher/agent/interlock/applyinator-active ] && [ "$i" -lt 60 ]; do
+  sleep 5
+  i=$((i + 1))
+done
+systemctl disable --now rancher-system-agent.service || true
+rm -f /etc/systemd/system/rancher-system-agent.service /etc/systemd/system/rancher-system-agent.env \
+  /etc/default/rancher-system-agent /etc/sysconfig/rancher-system-agent
+rm -rf /etc/systemd/system/rancher-system-agent.service.d /run/systemd/system/rancher-system-agent.service.d
+systemctl daemon-reload
+systemctl reset-failed rancher-system-agent.service 2>/dev/null || true
+rm -f /opt/rancher-system-agent/bin/rancher-system-agent /opt/rancher-system-agent/bin/rancher-system-agent-uninstall.sh \
+  /usr/local/bin/rancher-system-agent /usr/local/bin/rancher-system-agent-uninstall.sh
+rm -rf /etc/rancher/agent /var/lib/rancher/agent/rancher2_connection_info.json /var/lib/rancher/agent/work \
+  /var/lib/rancher/agent/applied /var/lib/rancher/agent/interlock /var/lib/rancher/agent/tmp \
+  /var/lib/rancher/agent/plans /var/lib/rancher/capr
+if systemctl is-active --quiet rancher-system-agent.service || pgrep -f "rancher-system-agen[t] sentinel" >/dev/null; then
+  echo "rancher-system-agent still runs" >&2
+  exit 1
+fi
+if [ "$(rke2_started)" != "$before" ]; then
+  echo "RKE2 restarted" >&2
+  exit 1
+fi
+'
+
+rancher_pods_gone() {
+  local pods
+  pods=$(kube_list pods cattle-system) || exit 1
+  [ "$(jq '[.[] | select(.metadata.labels.app == "rancher")] | length' <<<"$pods")" = 0 ]
+}
+
+# Stop the embedded Rancher, and the node agent that only Rancher drives.
+# Each part checks what it needs before and what it leaves after.
+migrate_rancher_stop_rancher() {
+  local record external rancher apiservices nodes count left
+  embedded_rancher_present || return 0
+  record=$(kube_get configmaps "$MIGRATION_NAMESPACE" "$MIGRATION_CONFIGMAP") || exit 1
+  [ -n "$record" ] || migration_fail "the preflight record $MIGRATION_NAMESPACE/$MIGRATION_CONFIGMAP is missing"
+  external=$(jq -r '.data.externalRancher' <<<"$record")
+  harvester_ingress_exists || migration_fail "the harvester Ingress is missing, so Rancher still serves the UI"
+  [ -z "$(kube_get ingresses cattle-system rancher-expose)" ] || migration_fail "rancher-expose still routes the UI to Rancher"
+
+  # Stop Rancher, then delete its APIService at once: an APIService without a backend blocks every
+  # namespace deletion, and Rancher creates it again while it runs.
+  rancher=$(kube_get deployments cattle-system rancher) || exit 1
+  if [ "$(jq -r '.spec.replicas' <<<"$rancher")" != 0 ]; then
+    kubectl scale deployments rancher -n cattle-system --replicas=0
+  fi
+  wait_for 600 "the Rancher pods to stop" rancher_pods_gone
+  kubectl delete apiservices v1.ext.cattle.io --ignore-not-found
+  kubectl delete services imperative-api-extension -n cattle-system --ignore-not-found
+  apiservices=$(kube_list apiservices) || exit 1
+  left=$(jq -r '[.[] | select(.metadata.name | endswith(".cattle.io")) | .metadata.name] | join(" ")' <<<"$apiservices")
+  [ -z "$left" ] || migration_fail "Rancher's APIServices remain: $left"
+
+  # Once Service rancher is gone, the cattle-cluster-agent of an external Rancher serves that
+  # Rancher itself (W3 C15, C16).
+  kubectl delete services rancher rancher-internal -n cattle-system --ignore-not-found
+
+  # Rancher's Plans would install the agent again. stv-aggregation holds the URL and token of an
+  # external Rancher, which cattle-cluster-agent writes only when it starts, so it stays then.
+  kubectl delete plans.upgrade.cattle.io system-agent-upgrader system-agent-upgrader-windows -n cattle-system --ignore-not-found
+  if [ "$external" != true ]; then
+    kubectl delete secrets stv-aggregation -n cattle-system --ignore-not-found
+  fi
+  for left in "services rancher" "services rancher-internal" "plans.upgrade.cattle.io system-agent-upgrader" \
+    "plans.upgrade.cattle.io system-agent-upgrader-windows"; do
+    [ -z "$(kube_get ${left% *} cattle-system ${left#* })" ] || migration_fail "cattle-system ${left/ //} remains"
+  done
+
+  # The node phase must find no agent that could apply a CAPR plan.
+  nodes=$(kube_list nodes) || exit 1
+  count=$(jq '[.[] | select(.metadata.labels["harvesterhci.io/managed"] == "true")] | length' <<<"$nodes")
+  run_node_plan "$SYSTEM_AGENT_PLAN" '{"harvesterhci.io/managed":"true"}' "$((count > 0 ? count : 1))" 900 "$DISABLE_SYSTEM_AGENT_SCRIPT"
+  kubectl delete plans.upgrade.cattle.io "$SYSTEM_AGENT_PLAN" -n cattle-system --ignore-not-found
+
+  # Hooks off: Rancher's chart hooks remove more than the release. The webhook applies its
+  # configurations itself, so they can outlive the release.
+  if helm status rancher-webhook -n cattle-system >/dev/null 2>&1; then
+    helm uninstall rancher-webhook -n cattle-system --no-hooks
+  fi
+  kubectl delete validatingwebhookconfigurations rancher.cattle.io --ignore-not-found
+  kubectl delete mutatingwebhookconfigurations rancher.cattle.io --ignore-not-found
+  kubectl label namespaces default harvesterhci.io/rancher-migration-probe=true --dry-run=server >/dev/null ||
+    migration_fail "namespace updates still fail after rancher-webhook is gone"
+  migration_log "the embedded Rancher, its APIService, rancher-webhook and every rancher-system-agent are stopped"
+}
