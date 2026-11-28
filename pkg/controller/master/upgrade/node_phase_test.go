@@ -617,6 +617,7 @@ func TestNodePhaseTakeoverFromOldController(t *testing.T) {
 		lhSettingClient:   fakeclients.LonghornSettingClient(cs.LonghornV1beta2().Settings),
 		lhSettingCache:    fakeclients.LonghornSettingCache(cs.LonghornV1beta2().Settings),
 		nodeUpgrader:      w.upgrader(),
+		restartLease:      freeRestartLease(cs),
 	}
 	reconcileUpgrade := func() {
 		t.Helper()

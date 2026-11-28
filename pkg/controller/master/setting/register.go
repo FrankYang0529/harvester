@@ -22,11 +22,9 @@ const (
 func Register(ctx context.Context, management *config.Management, options config.Options) error {
 	settings := management.HarvesterFactory.Harvesterhci().V1beta1().Setting()
 	secrets := management.CoreFactory.Core().V1().Secret()
-	clusters := management.ProvisioningFactory.Provisioning().V1().Cluster()
 	daemonsets := management.AppsFactory.Apps().V1().DaemonSet()
 	deployments := management.AppsFactory.Apps().V1().Deployment()
 	configmaps := management.CoreFactory.Core().V1().ConfigMap()
-	endpointSlices := management.DiscoveryFactory.Discovery().V1().EndpointSlice()
 	lhs := management.LonghornFactory.Longhorn().V1beta2().Setting()
 	lhVolumes := management.LonghornFactory.Longhorn().V1beta2().Volume()
 	managedCharts := management.RancherManagementFactory.Management().V3().ManagedChart()
@@ -34,7 +32,6 @@ func Register(ctx context.Context, management *config.Management, options config
 	helmChartConfigs := management.HelmFactory.Helm().V1().HelmChartConfig()
 	nodeConfigs := management.NodeConfigFactory.Node().V1beta1().NodeConfig()
 	node := management.CoreFactory.Core().V1().Node()
-	rkeControlPlane := management.RKEFactory.Rke().V1().RKEControlPlane()
 	kubevirt := management.VirtFactory.Kubevirt().V1().KubeVirt()
 	namespaces := management.CoreFactory.Core().V1().Namespace()
 	dynamicClient, err := dynamic.NewForConfig(management.RestConfig)
@@ -49,8 +46,6 @@ func Register(ctx context.Context, management *config.Management, options config
 		settingController:    settings,
 		secrets:              secrets,
 		secretCache:          secrets.Cache(),
-		clusters:             clusters,
-		clusterCache:         clusters.Cache(),
 		daemonsets:           daemonsets,
 		daemonsetCache:       daemonsets.Cache(),
 		deployments:          deployments,
@@ -62,7 +57,6 @@ func Register(ctx context.Context, management *config.Management, options config
 		longhornVolumeCache:  lhVolumes.Cache(),
 		configmaps:           configmaps,
 		configmapCache:       configmaps.Cache(),
-		endpointSliceCache:   endpointSlices.Cache(),
 		managedCharts:        managedCharts,
 		managedChartCache:    managedCharts.Cache(),
 		helmChartConfigs:     helmChartConfigs,
@@ -71,7 +65,6 @@ func Register(ctx context.Context, management *config.Management, options config
 		nodeConfigsCache:     nodeConfigs.Cache(),
 		nodeClient:           node,
 		nodeCache:            node.Cache(),
-		rkeControlPlaneCache: rkeControlPlane.Cache(),
 		kubeVirtConfig:       kubevirt,
 		kubeVirtConfigCache:  kubevirt.Cache(),
 		namespaces:           namespaces,
@@ -118,6 +111,10 @@ func Register(ctx context.Context, management *config.Management, options config
 	}
 
 	settings.OnChange(ctx, controllerName, controller.settingOnChanged)
+	// The node files go through SUC Plans, as the upgrade does, which runs in HCI mode only.
+	if options.HCIMode {
+		registerRKE2NodeConfig(ctx, management)
+	}
 	node.OnChange(ctx, controllerName, controller.nodeOnChanged)
 	relatedresource.WatchClusterScoped(ctx, watchNamespaceChanges, controller.watchNamespaceChanges, settings, namespaces)
 	return nil

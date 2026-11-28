@@ -11,6 +11,7 @@ import (
 	"github.com/harvester/harvester/pkg/config"
 	"github.com/harvester/harvester/pkg/generated/clientset/versioned/scheme"
 	"github.com/harvester/harvester/pkg/util/drainhelper"
+	"github.com/harvester/harvester/pkg/util/rke2restart"
 )
 
 const (
@@ -91,6 +92,7 @@ func Register(ctx context.Context, management *config.Management, options config
 		deploymentCache:    deployments.Cache(),
 		scClient:           storageClasses,
 		scCache:            storageClasses.Cache(),
+		restartLease:       rke2restart.NewForManagement(management),
 	}
 	upgrades.OnChange(ctx, upgradeControllerName, controller.OnChanged)
 	upgrades.OnRemove(ctx, upgradeControllerName, controller.OnRemove)

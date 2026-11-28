@@ -38,6 +38,7 @@ import (
 	"github.com/harvester/harvester/pkg/settings"
 	"github.com/harvester/harvester/pkg/upgradehelper/versionguard"
 	"github.com/harvester/harvester/pkg/util"
+	"github.com/harvester/harvester/pkg/util/rke2restart"
 )
 
 var (
@@ -120,6 +121,9 @@ type upgradeHandler struct {
 	deploymentCache  ctlappsv1.DeploymentCache
 
 	nodeUpgrader *nodeUpgrader
+	// The upgrade restarts RKE2 on every node, so it holds the RKE2 restart lease from the
+	// download of its ISO until it ends.
+	restartLease *rke2restart.Lease
 
 	lhSettingClient ctllhv1.SettingClient
 	lhSettingCache  ctllhv1.SettingCache
@@ -226,6 +230,12 @@ func (h *upgradeHandler) OnChanged(_ string, upgrade *harvesterv1.Upgrade) (*har
 		return upgrade, nil
 	}
 
+	if !rke2restart.UpgradeInProgress(upgrade) {
+		if err := h.restartLease.Release(rke2restart.UpgradeHolder(upgrade.Name)); err != nil {
+			return upgrade, err
+		}
+	}
+
 	// clean upgrade repo VMs and images if a upgrade succeeds.
 	if harvesterv1.UpgradeCompleted.IsTrue(upgrade) {
 		logrus.Infof("starting post-upgrade cleanup")
@@ -320,6 +330,16 @@ func (h *upgradeHandler) OnChanged(_ string, upgrade *harvesterv1.Upgrade) (*har
 		logrus.Infof("successfully completed post-upgrade cleanup")
 		latest.Labels[upgradeCleanupLabel] = StateSucceeded
 		return h.upgradeClient.Update(latest)
+	}
+
+	// Wait while a settings Plan or a promotion may restart RKE2. Once the upgrade holds the
+	// lease, neither starts until the upgrade ends.
+	if acquired, holder, err := h.restartLease.TryAcquire(rke2restart.UpgradeHolder(upgrade.Name)); err != nil {
+		return upgrade, err
+	} else if !acquired {
+		logrus.Infof("Upgrade %s/%s waits for the RKE2 restart lease, held by %q", upgrade.Namespace, upgrade.Name, holder)
+		h.upgradeController.EnqueueAfter(upgrade.Namespace, upgrade.Name, upgradeCommonRequeueInterval)
+		return upgrade, nil
 	}
 
 	if harvesterv1.ImageReady.IsTrue(upgrade) && harvesterv1.RepoProvisioned.GetStatus(upgrade) == "" {
@@ -457,6 +477,10 @@ func (h *upgradeHandler) OnRemove(_ string, upgrade *harvesterv1.Upgrade) (*harv
 		if waiting, err := h.ensureSkipManifestPlanCompleted(upgrade, false); err != nil || waiting {
 			return upgrade, err
 		}
+	}
+
+	if err := h.restartLease.Release(rke2restart.UpgradeHolder(upgrade.Name)); err != nil {
+		return upgrade, err
 	}
 
 	logrus.Debugf("Deleting upgrade %s", upgrade.Name)

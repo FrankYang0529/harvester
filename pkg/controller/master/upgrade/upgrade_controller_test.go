@@ -993,6 +993,7 @@ func TestUpgradeHandler_OnChanged(t *testing.T) {
 			deploymentCache:    fakeclients.DeploymentCache(clientset.AppsV1().Deployments),
 			scClient:           fakeclients.StorageClassClient(clientset.StorageV1().StorageClasses),
 			scCache:            fakeclients.StorageClassCache(clientset.StorageV1().StorageClasses),
+			restartLease:       freeRestartLease(clientset),
 		}
 		var actual output
 		actual.upgrade, actual.err = handler.OnChanged(tc.given.key, tc.given.upgrade)
