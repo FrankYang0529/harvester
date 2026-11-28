@@ -4,10 +4,12 @@ import (
 	"context"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
 
+	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester/pkg/config"
 	"github.com/harvester/harvester/pkg/generated/clientset/versioned/scheme"
 	"github.com/harvester/harvester/pkg/util/drainhelper"
@@ -122,6 +124,10 @@ func Register(ctx context.Context, management *config.Management, options config
 	}
 	jobs.OnChange(ctx, jobControllerName, jobHandler.OnChanged)
 
+	gate, err := newRancherFreeGate(management.ClientSet, management.RestConfig)
+	if err != nil {
+		return err
+	}
 	controller.nodeUpgrader = &nodeUpgrader{
 		ctx:           ctx,
 		upgradeClient: upgrades,
@@ -133,6 +139,19 @@ func Register(ctx context.Context, management *config.Management, options config
 			return drainhelper.DrainNodeWithTimeout(ctx, management.RestConfig, node, nodeDrainAttemptTimeout)
 		},
 		sendRestoreVMJob: jobHandler.sendRestoreVMJob,
+		finalCheck: func(upgrade *harvesterv1.Upgrade) ([]string, error) {
+			violations, err := gate.check(ctx, upgrade)
+			if err != nil {
+				return nil, err
+			}
+			for _, violation := range violations {
+				logrus.Warnf("Upgrade %s failed the Rancher-free check: %s", upgrade.Name, violation)
+			}
+			if len(violations) == 0 {
+				logrus.Infof("Upgrade %s passed the Rancher-free check", upgrade.Name)
+			}
+			return violations, nil
+		},
 	}
 
 	deploymentHandler := &deploymentHandler{

@@ -36,6 +36,10 @@ type phaseWorld struct {
 	drained   []string
 	restored  []string
 	drainErr  error
+	// checked lists the node states that each final check saw.
+	checked    []map[string]string
+	violations []string
+	checkErr   error
 }
 
 func newPhaseWorld(t *testing.T, upgrade *harvesterv1.Upgrade, nodes ...*corev1.Node) *phaseWorld {
@@ -65,6 +69,14 @@ func (w *phaseWorld) upgrader() *nodeUpgrader {
 		sendRestoreVMJob: func(_ *harvesterv1.Upgrade, node *corev1.Node, _ *repoinfo.RepoInfo) error {
 			w.restored = append(w.restored, node.Name)
 			return nil
+		},
+		finalCheck: func(upgrade *harvesterv1.Upgrade) ([]string, error) {
+			states := map[string]string{}
+			for name, status := range upgrade.Status.NodeStatuses {
+				states[name] = status.State
+			}
+			w.checked = append(w.checked, states)
+			return w.violations, w.checkErr
 		},
 	}
 }
@@ -690,6 +702,73 @@ func TestNodePhaseTakeoverAfterOldControllerStartedNodes(t *testing.T) {
 		"node-2": nodeStateImagesPreloaded,
 		"node-3": nodeStateImagesPreloaded,
 	}, w.states())
+}
+
+func TestNodePhaseFinalCheckRunsOnceAfterTheLastNode(t *testing.T) {
+	w := newPhaseWorld(t, newPhaseUpgrade(t, "", "node-1", "node-2", "node-3"),
+		serverNode("node-1"), serverNode("node-2"), serverNode("node-3"))
+
+	w.upgradeNode(t, "node-1")
+	w.upgradeNode(t, "node-2")
+	assert.Empty(t, w.checked, "no final check before the last node")
+
+	w.upgradeNode(t, "node-3")
+	assert.Equal(t, []map[string]string{{
+		"node-1": StateSucceeded,
+		"node-2": StateSucceeded,
+		"node-3": nodeStateWaitingReboot,
+	}}, w.checked)
+
+	upgrade := w.upgrade()
+	assert.True(t, harvesterv1.NodesUpgraded.IsTrue(upgrade))
+	assert.True(t, harvesterv1.UpgradeCompleted.IsTrue(upgrade))
+	assert.Equal(t, StateSucceeded, upgrade.Labels[upgradeStateLabel])
+
+	w.mustSync()
+	assert.Len(t, w.checked, 1, "a finished node phase does not check again")
+}
+
+func TestNodePhaseFinalCheckViolationsFailTheUpgrade(t *testing.T) {
+	w := newPhaseWorld(t, newPhaseUpgrade(t, "", "node-1", "node-2"), serverNode("node-1"), serverNode("node-2"))
+	w.upgradeNode(t, "node-1")
+
+	w.violations = []string{"node node-1 has UID b, it had a before the upgrade", "pod cattle-system/rancher-6b9c is a Rancher pod"}
+	w.upgradeNode(t, "node-2")
+
+	want := "the Rancher-free check after the upgrade found 2 problem(s): " +
+		"node node-1 has UID b, it had a before the upgrade; pod cattle-system/rancher-6b9c is a Rancher pod"
+	upgrade := w.upgrade()
+	assert.Equal(t, map[string]string{"node-1": StateSucceeded, "node-2": StateSucceeded}, w.states())
+	assert.True(t, harvesterv1.NodesUpgraded.IsFalse(upgrade))
+	assert.Equal(t, "RancherFreeCheckFailed", harvesterv1.NodesUpgraded.GetReason(upgrade))
+	assert.Equal(t, want, harvesterv1.NodesUpgraded.GetMessage(upgrade))
+	assert.True(t, harvesterv1.UpgradeCompleted.IsFalse(upgrade))
+	assert.Equal(t, "RancherFreeCheckFailed", harvesterv1.UpgradeCompleted.GetReason(upgrade))
+	assert.Equal(t, want, harvesterv1.UpgradeCompleted.GetMessage(upgrade))
+	assert.Equal(t, StateFailed, upgrade.Labels[upgradeStateLabel])
+
+	w.mustSync()
+	assert.Len(t, w.checked, 1)
+	assert.Equal(t, upgrade, w.upgrade(), "a failed upgrade stays failed")
+}
+
+func TestNodePhaseFinalCheckErrorRetries(t *testing.T) {
+	w := newPhaseWorld(t, newPhaseUpgrade(t, "node-1", "node-1"), serverNode("node-1"))
+	w.mustSync()
+	w.completeJob(upgradeJobTypeSingleNodeUpgrade, "node-1")
+	w.mustSync()
+	w.reboot("node-1", phaseNewOS)
+
+	w.checkErr = errors.New("no running etcd pod")
+	require.ErrorIs(t, w.sync(), w.checkErr)
+	assert.Equal(t, nodeStateWaitingReboot, w.state("node-1"), "the node is not marked while the check cannot run")
+	assert.True(t, harvesterv1.NodesUpgraded.IsUnknown(w.upgrade()))
+
+	w.checkErr = nil
+	w.mustSync()
+	assert.Equal(t, StateSucceeded, w.state("node-1"))
+	assert.True(t, harvesterv1.UpgradeCompleted.IsTrue(w.upgrade()))
+	assert.Len(t, w.checked, 2)
 }
 
 func mustLonghornSetting(t *testing.T, w *phaseWorld, name string) string {

@@ -49,6 +49,9 @@ type nodeUpgrader struct {
 	jobCache         jobv1.JobCache
 	drainNode        func(ctx context.Context, node *corev1.Node) error
 	sendRestoreVMJob func(upgrade *harvesterv1.Upgrade, node *corev1.Node, repoInfo *repoinfo.RepoInfo) error
+	// finalCheck runs when the last node finishes. It returns what is wrong with the upgraded
+	// cluster, which fails the upgrade, or an error when it could not check.
+	finalCheck func(upgrade *harvesterv1.Upgrade) ([]string, error)
 }
 
 // sync moves the node the upgrade works on by at most one state.
@@ -223,7 +226,8 @@ func (u *nodeUpgrader) currentNode(upgrade *harvesterv1.Upgrade) (string, error)
 }
 
 // finishNode ends the node's upgrade: it restores the VMs that the upgrade stopped on the node,
-// uncordons the node and marks it Succeeded.
+// uncordons the node and marks it Succeeded. After the last node it runs the final check, and
+// its violations fail the upgrade although every node succeeded.
 func (u *nodeUpgrader) finishNode(upgrade, toUpdate *harvesterv1.Upgrade, node *corev1.Node, repoInfo *repoinfo.RepoInfo) error {
 	if err := u.sendRestoreVMJob(upgrade, node, repoInfo); err != nil {
 		return err
@@ -234,7 +238,26 @@ func (u *nodeUpgrader) finishNode(upgrade, toUpdate *harvesterv1.Upgrade, node *
 	}); err != nil {
 		return err
 	}
+	last := true
+	for name, status := range upgrade.Status.NodeStatuses {
+		last = last && (name == node.Name || status.State == StateSucceeded)
+	}
+	var violations []string
+	if last {
+		var err error
+		if violations, err = u.finalCheck(upgrade); err != nil {
+			return fmt.Errorf("failed to run the final check of upgrade %s: %w", upgrade.Name, err)
+		}
+	}
 	setNodeUpgradeStatus(toUpdate, node.Name, StateSucceeded, "", "")
+	if len(violations) > 0 {
+		// This overrides the NodesUpgraded=True that the last Succeeded set, and markComplete
+		// then sets UpgradeCompleted=False.
+		message := finalCheckMessage(violations)
+		setNodesUpgradedCondition(toUpdate, corev1.ConditionFalse, finalCheckFailedReason, message)
+		harvesterv1.UpgradeCompleted.Reason(toUpdate, finalCheckFailedReason)
+		harvesterv1.UpgradeCompleted.Message(toUpdate, message)
+	}
 	return nil
 }
 
