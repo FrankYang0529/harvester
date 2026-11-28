@@ -23,6 +23,8 @@ const (
 	cattleAuthHeader = "X-API-Cattle-Auth"
 
 	loginPath = "/v1-public/login"
+	// v3LoginPath is Rancher's v3 login, which takes ?action=login.
+	v3LoginPath = "/v3-public/localProviders/local"
 )
 
 var (
@@ -73,7 +75,8 @@ func (m *Manager) Middleware(next http.Handler) http.Handler {
 			}
 			ctx = request.WithUser(ctx, unauthenticatedUser)
 		} else {
-			if fromCookie && changesState(req) && req.URL.Path != loginPath && !matchesCSRF(req) {
+			login := req.URL.Path == loginPath || req.URL.Path == v3LoginPath
+			if fromCookie && changesState(req) && !login && !matchesCSRF(req) {
 				WriteError(rw, validation.InvalidCSRFToken, "Invalid CSRF token")
 				return
 			}
@@ -84,7 +87,7 @@ func (m *Manager) Middleware(next http.Handler) http.Handler {
 }
 
 // publicPath reports whether an anonymous request may reach req's path: what the login page
-// needs, plus readyz, which checks a token of its own.
+// needs, Rancher's v3 login for API clients, and readyz, which checks a token of its own.
 func publicPath(req *http.Request) bool {
 	p := req.URL.Path
 	// A path with dot segments could match a public prefix and route elsewhere.
@@ -96,7 +99,7 @@ func publicPath(req *http.Request) bool {
 		p == "/dashboard", strings.HasPrefix(p, "/dashboard/"),
 		p == "/v1/harvester/ui-info",
 		p == "/v1/harvester/plugin-assets", strings.HasPrefix(p, "/v1/harvester/plugin-assets/"),
-		strings.HasPrefix(p, "/v1-public/"),
+		strings.HasPrefix(p, "/v1-public/"), p == v3LoginPath,
 		p == "/rancherversion", p == "/version",
 		p == "/v1/harvester/readyz":
 		return true

@@ -56,6 +56,10 @@ func TestMiddlewareRejectsAnonymousRequests(t *testing.T) {
 		"encoded dot segments":     httptest.NewRequest(http.MethodGet, "/dashboard/%2e%2e/v1/harvester/secrets", nil),
 		"kube proxy":               httptest.NewRequest(http.MethodGet, "/api/v1/secrets", nil),
 		"support bundle download":  httptest.NewRequest(http.MethodGet, "/v1/harvester/supportbundles/x/download", nil),
+		"v3 password change":       httptest.NewRequest(http.MethodPost, "/v3/users?action=changepassword", nil),
+		"other v3-public paths":    httptest.NewRequest(http.MethodGet, "/v3-public/authProviders", nil),
+		"dot segments after the v3 login": httptest.NewRequest(http.MethodPost,
+			"/v3-public/localProviders/local/../../../v3/users?action=changepassword", nil),
 	} {
 		t.Run(name, func(t *testing.T) {
 			rw, next := serve(f.manager, req)
@@ -77,6 +81,7 @@ func TestMiddlewareLetsAnonymousRequestsReachPublicPaths(t *testing.T) {
 		"GET /v1/harvester/plugin-assets/harvester-1.0.0.umd.min.js",
 		"GET /v1-public/authproviders",
 		"POST /v1-public/login",
+		"POST /v3-public/localProviders/local?action=login",
 		"GET /rancherversion",
 		"GET /version",
 		"GET /v1/harvester/readyz",
@@ -143,6 +148,8 @@ func TestMiddlewareChecksCSRFForCookieSessions(t *testing.T) {
 		{"cookie POST with a matching query", withCSRF(cookieRequest(http.MethodPost, "/v1/logout?CSRF=abc", bearer), "abc", ""), http.StatusOK},
 		{"cookie GET turned into DELETE", cookieRequest(http.MethodGet, "/v1/harvester/kubevirt.io.virtualmachines/default/vm?_method=DELETE", bearer), http.StatusUnprocessableEntity},
 		{"login is exempt", cookieRequest(http.MethodPost, "/v1-public/login", bearer), http.StatusOK},
+		{"v3 login is exempt", cookieRequest(http.MethodPost, "/v3-public/localProviders/local?action=login", bearer), http.StatusOK},
+		{"v3 password change is not", cookieRequest(http.MethodPost, "/v3/users?action=changepassword", bearer), http.StatusUnprocessableEntity},
 		{"bearer POST needs no CSRF", func() *http.Request {
 			r := bearerRequest(bearer)
 			r.Method = http.MethodPost

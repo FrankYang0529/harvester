@@ -56,6 +56,9 @@ func (h *Handler) Routes(m *mux.Router, k8sResource, k8sProxy http.Handler) {
 	m.Path("/v1/{type:ext\\.cattle\\.io\\.selfusers?}").Methods(http.MethodPost).HandlerFunc(h.selfUser)
 	m.Path("/v1/{type:ext\\.cattle\\.io\\.passwordchangerequests?}").Methods(http.MethodPost).HandlerFunc(h.changePassword)
 	m.Path("/v1/{type:management\\.cattle\\.io\\.users}/{nameorns}").Methods(http.MethodGet).Handler(h.user(k8sResource))
+	// Rancher's v3 login and password change, for scripts and the documented API.
+	m.Path("/v3-public/localProviders/local").Methods(http.MethodPost).HandlerFunc(h.v3Login)
+	m.Path("/v3/users").Methods(http.MethodPost).HandlerFunc(h.v3ChangePassword)
 	m.Path("/v3/principals").Methods(http.MethodGet).HandlerFunc(h.principals)
 	m.Path("/v3/principals/{id}").Methods(http.MethodGet).HandlerFunc(h.principal)
 
@@ -120,6 +123,16 @@ func writeJSON(rw http.ResponseWriter, status int, body any) {
 
 func writeServerError(rw http.ResponseWriter, err error) {
 	auth.WriteError(rw, validation.ServerError, err.Error())
+}
+
+// hasAction reports whether req asks for the norman action name, and answers 404 when it
+// does not.
+func hasAction(rw http.ResponseWriter, req *http.Request, name string) bool {
+	if req.URL.Query().Get("action") == name {
+		return true
+	}
+	auth.WriteError(rw, validation.NotFound, "action not found")
+	return false
 }
 
 func decode(rw http.ResponseWriter, req *http.Request, into any) bool {
