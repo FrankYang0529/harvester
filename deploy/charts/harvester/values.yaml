@@ -395,9 +395,9 @@ service:
 
     ## Specify the port of HTTP endpoint,
     ## this port will be closed if set to 0.
-    ## defaults to "0".
+    ## The harvester Ingress sends requests here, so it must be set when ingress.enabled is true.
     ##
-    httpPort: 0
+    httpPort: 8080
 
     ## Specify the session affinity,
     ## defaults to "ClientIP".
@@ -611,6 +611,14 @@ longhorn:
     restrictInternalTraffic: false
 
 rancherEmbedded: false
+
+## The Ingress that serves the UI and the API at https://<VIP>/ through traefik.
+## An upgrade from a release that embeds Rancher sets it to false while Rancher's own
+## cattle-system/rancher-expose Ingress still serves "/", and sets it to true in the step that
+## removes rancher-expose, so two Ingresses never serve "/" at the same time.
+ingress:
+  enabled: true
+  className: traefik
 
 webhook:
   replicas: 3

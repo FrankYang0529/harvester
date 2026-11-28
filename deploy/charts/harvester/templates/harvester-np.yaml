@@ -19,3 +19,16 @@ spec:
       port: 8443
     - protocol: TCP
       port: 8080
+{{- if .Values.ingress.enabled }}
+  # traefik, the backend of the harvester Ingress.
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: rke2-traefik
+    ports:
+    - protocol: TCP
+      port: {{ .Values.service.harvester.httpPort }}
+{{- end }}

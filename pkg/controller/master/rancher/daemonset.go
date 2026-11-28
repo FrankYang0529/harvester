@@ -33,19 +33,9 @@ func (h *Handler) reconcileIngressResources(_ string, ds *appsv1.DaemonSet) (*ap
 	if ds.Name == util.Rke2TraefikAppName && ds.Namespace == util.KubeSystemNamespace {
 		logrus.Info("found traefik ds, checking if ingress object needs an update")
 		// traefik exists.. lets verify ingress and update settings
-		ingressObj, err := h.ingresses.Get(util.CattleSystemNamespaceName, util.RancherExposeIngressName, metav1.GetOptions{})
+		rerunExpose, err := h.ensureTraefikIngressClass()
 		if err != nil {
-			return ds, fmt.Errorf("error looking up ingress object %s: %w", util.RancherExposeIngressName, err)
-		}
-
-		var rerunExpose bool
-		// update ingressClassName to traefik if needed
-		if ingressObj.Spec.IngressClassName == nil || *ingressObj.Spec.IngressClassName != util.TraefikIngressClassName {
-			ingressObj.Spec.IngressClassName = ptr.To(util.TraefikIngressClassName)
-			if _, err := h.ingresses.Update(ingressObj); err != nil {
-				return ds, fmt.Errorf("error updating ingress class on rancher-expose ingress: %w", err)
-			}
-			rerunExpose = true
+			return ds, err
 		}
 
 		// re-run registerExposeService may be needed since in HA nodes during upgrade traefik / nginx will be flapping until all controlplane nodes
@@ -85,6 +75,27 @@ func (h *Handler) reconcileIngressResources(_ string, ds *appsv1.DaemonSet) (*ap
 		return ds, err
 	}
 	return ds, nil
+}
+
+// ensureTraefikIngressClass sets ingressClassName traefik on the rancher-expose Ingress, and
+// reports whether it changed it. A fresh install has no rancher-expose: the harvester chart's
+// own Ingress serves the UI.
+func (h *Handler) ensureTraefikIngressClass() (bool, error) {
+	ingressObj, err := h.ingresses.Get(util.CattleSystemNamespaceName, util.RancherExposeIngressName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("error looking up ingress object %s: %w", util.RancherExposeIngressName, err)
+	}
+	if ingressObj.Spec.IngressClassName != nil && *ingressObj.Spec.IngressClassName == util.TraefikIngressClassName {
+		return false, nil
+	}
+	ingressObj.Spec.IngressClassName = ptr.To(util.TraefikIngressClassName)
+	if _, err := h.ingresses.Update(ingressObj); err != nil {
+		return false, fmt.Errorf("error updating ingress class on rancher-expose ingress: %w", err)
+	}
+	return true, nil
 }
 
 func (h *Handler) triggerTLSCertificateSettingUpdate() error {
