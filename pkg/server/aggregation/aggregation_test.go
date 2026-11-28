@@ -24,11 +24,14 @@ import (
 	"time"
 
 	"github.com/rancher/remotedialer"
+	"github.com/rancher/wrangler/v3/pkg/generic"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apiserver/pkg/endpoints/request"
+	"k8s.io/client-go/tools/cache"
 )
 
 const (
@@ -37,6 +40,8 @@ const (
 	tokenA       = "token-a"
 	tokenB       = "token-b"
 	clientKey    = "steve"
+	// clientKeyB is the key of a session that tokenB opened.
+	clientKeyB = "steve-b"
 )
 
 var (
@@ -156,7 +161,7 @@ func TestOnSecretServesHandler(t *testing.T) {
 		user, _ := request.UserFrom(req.Context())
 		fmt.Fprintf(rw, "hello %s", user.GetName())
 	})
-	h := newTestHandler(t, whoami)
+	h, _ := newTestHandler(t, whoami)
 
 	_, err := h.OnSecret("", aggregationSecret(s.url, tokenA, internalCA.pem))
 	require.NoError(t, err)
@@ -211,7 +216,7 @@ func TestOnSecretRestartsOnChange(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			s := startServer(t, internalCA.issue(internalName))
-			h := newTestHandler(t, http.NotFoundHandler())
+			h, _ := newTestHandler(t, http.NotFoundHandler())
 			_, err := h.OnSecret("", aggregationSecret(s.url, tokenA, internalCA.pem))
 			require.NoError(t, err)
 			require.Eventually(t, func() bool { return s.connects.Load() == 1 }, 10*time.Second, 10*time.Millisecond)
@@ -240,17 +245,28 @@ type testServer struct {
 }
 
 func startServer(t *testing.T, cert tls.Certificate) *testServer {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	return startServerOn(t, cert, listener)
+}
+
+func startServerOn(t *testing.T, cert tls.Certificate, listener net.Listener) *testServer {
 	s := &testServer{}
 	s.tunnel = remotedialer.New(func(req *http.Request) (string, bool, error) {
 		switch req.Header.Get("Authorization") {
-		case "Bearer " + tokenA, "Bearer " + tokenB:
+		case "Bearer " + tokenA:
 			s.connects.Add(1)
 			return clientKey, true, nil
+		case "Bearer " + tokenB:
+			s.connects.Add(1)
+			return clientKeyB, true, nil
 		}
 		return "", false, nil
 	}, remotedialer.DefaultErrorWriter)
 
 	server := httptest.NewUnstartedServer(s.tunnel)
+	server.Listener.Close()
+	server.Listener = listener
 	server.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
 	server.StartTLS()
 	t.Cleanup(server.Close)
@@ -288,15 +304,24 @@ func connectOnce(t *testing.T, s *testServer, caCert []byte) error {
 	}
 }
 
-func newTestHandler(t *testing.T, httpHandler http.Handler) *handler {
+// newTestHandler returns a client whose Service and EndpointSlice caches hold what the
+// returned fakeCluster holds.
+func newTestHandler(t *testing.T, httpHandler http.Handler) (*handler, *fakeCluster) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	return &handler{
-		ctx:       ctx,
-		handler:   httpHandler,
-		namespace: "harvester-system",
-		name:      "harvester-aggregation",
+	c := &fakeCluster{
+		services:       cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}),
+		endpointSlices: cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}),
 	}
+	c.h = &handler{
+		ctx:            ctx,
+		handler:        httpHandler,
+		namespace:      "harvester-system",
+		name:           "harvester-aggregation",
+		services:       generic.NewCache[*corev1.Service](c.services, corev1.Resource("services")),
+		endpointSlices: generic.NewCache[*discoveryv1.EndpointSlice](c.endpointSlices, discoveryv1.Resource("endpointslices")),
+	}
+	return c.h, c
 }
 
 func aggregationSecret(url, token string, caCert []byte) *corev1.Secret {

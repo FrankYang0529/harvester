@@ -184,7 +184,6 @@ func (s *HarvesterServer) ListenAndServe(listenerCfg *dynamiclistener.Config, op
 	}
 
 	s.steve.StartAggregation(s.Context)
-	s.startAggregation(opts)
 
 	if err := server.ListenAndServe(s.Context, opts.HTTPSListenPort, opts.HTTPListenPort, s.Handler, listenOpts); err != nil {
 		return err
@@ -278,6 +277,10 @@ func (s *HarvesterServer) generateSteveServer(options config.Options) error {
 
 	// add custom templates if needed
 	s.steve.SchemaFactory.AddTemplate(customizers.VMCustomizerTemplate)
+	// The aggregation client registers before the controllers start. A Service or
+	// EndpointSlice controller registered later never starts on a pod that is not the
+	// leader.
+	s.startAggregation(options)
 	return s.start(options)
 }
 
@@ -302,8 +305,11 @@ func (s *HarvesterServer) start(options config.Options) error {
 }
 
 func (s *HarvesterServer) startAggregation(options config.Options) {
+	management := s.Scaled().Management
 	aggregation.Watch(s.Context,
-		s.Scaled().Management.CoreFactory.Core().V1().Secret(),
+		management.CoreFactory.Core().V1().Secret(),
+		management.CoreFactory.Core().V1().Service(),
+		management.DiscoveryFactory.Discovery().V1().EndpointSlice(),
 		options.Namespace,
 		data.AggregationSecretName,
 		s.steve)
