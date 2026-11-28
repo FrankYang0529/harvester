@@ -1,0 +1,455 @@
+// Package manifeststest runs the steps of package/upgrade/upgrade_manifests.sh against a fake
+// cluster.
+package manifeststest
+
+import (
+	"bufio"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const (
+	upgradeName        = "hvst-upgrade-test"
+	sourceChartVersion = "1.9.1"
+	targetChartVersion = "1.11.0"
+	vip                = "192.168.100.10"
+)
+
+func TestMain(m *testing.M) {
+	if dir := os.Getenv(stateEnv); dir != "" {
+		switch tool := filepath.Base(os.Args[0]); tool {
+		case "kubectl", "helm", "curl":
+			os.Exit(runFake(dir, tool, os.Args[1:]))
+		}
+	}
+	os.Exit(m.Run())
+}
+
+type fixture struct {
+	*fakeCluster
+	bin string
+	tmp string
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	for _, tool := range []string{"bash", "jq", "yq"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("the upgrade scripts need %s", tool)
+		}
+	}
+	base := t.TempDir()
+	f := &fixture{
+		fakeCluster: &fakeCluster{dir: filepath.Join(base, "state")},
+		bin:         filepath.Join(base, "bin"),
+		tmp:         filepath.Join(base, "tmp"),
+	}
+	self, err := os.Executable()
+	require.NoError(t, err)
+	for _, dir := range []string{f.dir, f.bin, f.tmp} {
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+	}
+	for _, tool := range []string{"kubectl", "helm", "curl"} {
+		require.NoError(t, os.Symlink(self, filepath.Join(f.bin, tool)))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(f.bin, "sleep"), []byte("#!/bin/sh\nexit 0\n"), 0o755))
+	f.setFlag("target-chart-version", targetChartVersion)
+	return f
+}
+
+// script runs commands in bash after sourcing upgrade_manifests.sh, as the apply-manifests Job
+// would run them, and returns the combined output.
+func (f *fixture) script(t *testing.T, commands string) (string, error) {
+	t.Helper()
+	path, err := filepath.Abs(filepath.Join("..", "..", "..", "..", "..", "package", "upgrade", "upgrade_manifests.sh"))
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bash", "-e", "-c", `source "$1"; UPGRADE_TMP_DIR=$2; cd "$2"; `+commands, "harness", path, f.tmp)
+	cmd.Env = append(os.Environ(),
+		"PATH="+f.bin+":"+os.Getenv("PATH"),
+		stateEnv+"="+f.dir,
+		"HARVESTER_UPGRADE_NAME="+upgradeName,
+		"TMPDIR="+f.tmp,
+	)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, ctx.Err(), "the script timed out:\n%s", out)
+	return string(out), err
+}
+
+func (f *fixture) mustRun(t *testing.T, commands string) string {
+	t.Helper()
+	out, err := f.script(t, commands)
+	require.NoError(t, err, out)
+	return out
+}
+
+// changes returns the changes that the scripts made, in order.
+func (f *fixture) changes(t *testing.T) []mutation {
+	t.Helper()
+	file, err := os.Open(filepath.Join(f.dir, "mutations.log"))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	require.NoError(t, err)
+	defer file.Close()
+	var changes []mutation
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 1<<20), 1<<24)
+	for scanner.Scan() {
+		var m mutation
+		require.NoError(t, json.Unmarshal(scanner.Bytes(), &m))
+		changes = append(changes, m)
+	}
+	require.NoError(t, scanner.Err())
+	return changes
+}
+
+// changesSince returns the changes after the first n.
+func (f *fixture) changesSince(t *testing.T, n int) []mutation {
+	all := f.changes(t)
+	if n > len(all) {
+		return nil
+	}
+	return all[n:]
+}
+
+func (f *fixture) nodeActions(t *testing.T) []string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(f.dir, "node-actions.log"))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	require.NoError(t, err)
+	return strings.Split(strings.TrimSpace(string(b)), "\n")
+}
+
+func (f *fixture) object(t *testing.T, resource, namespace, name string) object {
+	t.Helper()
+	obj, ok := f.get(resource, namespace, name)
+	require.True(t, ok, "%s %s/%s is missing", resource, namespace, name)
+	return obj
+}
+
+func (f *fixture) exists(resource, namespace, name string) bool {
+	_, ok := f.get(resource, namespace, name)
+	return ok
+}
+
+func (f *fixture) add(resource, apiVersion, kind, namespace, name string, fields object) {
+	metadata := object{"name": name}
+	if namespace != "" {
+		metadata["namespace"] = namespace
+	}
+	if extra, ok := fields["metadata"].(object); ok {
+		for k, v := range extra {
+			metadata[k] = v
+		}
+	}
+	if metadata["uid"] == nil {
+		metadata["uid"] = "uid-" + name
+	}
+	obj := object{"apiVersion": apiVersion, "kind": kind}
+	for k, v := range fields {
+		obj[k] = v
+	}
+	obj["metadata"] = metadata
+	f.put(resource, obj)
+}
+
+func b64(s string) string {
+	return base64.StdEncoding.EncodeToString([]byte(s))
+}
+
+func labels(kv ...string) object {
+	m := object{}
+	for i := 0; i+1 < len(kv); i += 2 {
+		m[kv[i]] = kv[i+1]
+	}
+	return m
+}
+
+// types installs the resource types that every Harvester has.
+func (f *fixture) types() {
+	for _, r := range []string{"secrets", "configmaps", "deployments", "pods", "services", "nodes", "ingresses",
+		"apiservices", "plans.upgrade.cattle.io", "users.management.cattle.io", "clusters.management.cattle.io",
+		managedCharts, "settings.harvesterhci.io", tlsStores, "validatingwebhookconfigurations",
+		"mutatingwebhookconfigurations", "virtualmachineinstances.kubevirt.io", helmReleases, "storageclasses",
+		"settings.longhorn.io", "kubevirts.kubevirt.io"} {
+		f.install(r)
+	}
+	f.add("services", "v1", "Service", "kube-system", "ingress-expose", object{"spec": object{"loadBalancerIP": vip}})
+	f.add("configmaps", "v1", "ConfigMap", "harvester-system", "vip", object{"data": object{"ip": vip}})
+	f.add(helmReleases, "helm/v3", "Release", "harvester-system", "harvester", object{"values": object{
+		"generalJob": object{"image": object{"repository": "registry.suse.com/bci/bci-base", "tag": "16.0"}},
+	}})
+	f.add("settings.harvesterhci.io", "harvesterhci.io/v1beta1", "Setting", "", "ssl-certificates", object{"value": ""})
+	f.add("virtualmachineinstances.kubevirt.io", "kubevirt.io/v1", "VirtualMachineInstance", "default", "vm-1", object{})
+	f.add("pods", "v1", "Pod", "kube-system", "etcd-node-1", object{
+		"metadata": object{"labels": labels("component", "etcd")}, "status": object{"phase": "Running"}})
+	f.setFlag("etcd-members", "8e9e05c52164694d, started, node-1-6c1a, https://10.0.0.1:2380, https://10.0.0.1:2379, false\n"+
+		"91bc3c398fb3c146, started, node-2-0b7e, https://10.0.0.2:2380, https://10.0.0.2:2379, false\n")
+	for _, n := range []string{"node-1", "node-2", "node-3"} {
+		f.add("nodes", "v1", "Node", "", n, object{"metadata": object{"labels": labels(
+			"kubernetes.io/hostname", n, "node-role.kubernetes.io/control-plane", "true",
+			"node-role.kubernetes.io/etcd", "true", "harvesterhci.io/managed", "true")}})
+	}
+	f.add("nodes", "v1", "Node", "", "witness", object{"metadata": object{"labels": labels(
+		"kubernetes.io/hostname", "witness", "node-role.kubernetes.io/etcd", "true",
+		"node-role.harvesterhci.io/witness", "true", "harvesterhci.io/managed", "true")}})
+	for _, chart := range []string{"harvester", "harvester-crd", "rancher-monitoring-crd", "rancher-logging-crd"} {
+		f.add(managedCharts, "management.cattle.io/v3", "ManagedChart", "fleet-local", chart, object{
+			"metadata": object{"generation": float64(1)},
+			"spec":     object{"version": sourceChartVersion, "timeoutSeconds": float64(600)},
+			"status":   object{"observedGeneration": float64(1), "summary": object{"ready": float64(1)}, "unavailable": float64(0)},
+		})
+	}
+}
+
+// rancherCluster is a v1.9.1 cluster with three servers and a witness, as the previous release leaves it.
+func rancherCluster(t *testing.T) *fixture {
+	f := newFixture(t)
+	f.types()
+	for _, r := range []string{"machines.cluster.x-k8s.io", "clusters.cluster.x-k8s.io", "rkecontrolplanes.rke.cattle.io"} {
+		f.install(r)
+	}
+	f.add("deployments", "apps/v1", "Deployment", "cattle-system", "rancher", object{"spec": object{"replicas": float64(3)}})
+	for _, p := range []string{"rancher-7d9f-a", "rancher-7d9f-b"} {
+		f.add("pods", "v1", "Pod", "cattle-system", p, object{
+			"metadata": object{"labels": labels("app", "rancher")}, "status": object{"phase": "Running"}})
+	}
+	f.add("pods", "v1", "Pod", "cattle-system", "helm-operation-done", object{"status": object{"phase": "Succeeded"}})
+	for i, m := range []string{"custom-1", "custom-2", "custom-3", "custom-4"} {
+		f.add("secrets", "v1", "Secret", "fleet-local", m+"-machine-plan", object{
+			"type": "rke.cattle.io/machine-plan",
+			"data": object{"plan": b64("plan-" + m), "appliedPlan": b64("plan-" + m), "plan-state": b64("succeeded")},
+		})
+		f.add("machines.cluster.x-k8s.io", "cluster.x-k8s.io/v1beta1", "Machine", "fleet-local", m, object{
+			"status": object{"phase": "Running", "nodeRef": object{"name": []string{"node-1", "node-2", "node-3", "witness"}[i]}}})
+	}
+	f.add("clusters.cluster.x-k8s.io", "cluster.x-k8s.io/v1beta1", "Cluster", "fleet-local", "local", object{"spec": object{}})
+	f.add("rkecontrolplanes.rke.cattle.io", "rke.cattle.io/v1", "RKEControlPlane", "fleet-local", "local", object{
+		"spec": object{"rotateCertificates": object{"generation": float64(2)}}, "status": object{"certificateRotationGeneration": float64(2)}})
+	f.add("secrets", "v1", "Secret", "fleet-local", "local-rke-state", object{
+		"metadata": object{"ownerReferences": []any{object{"apiVersion": "rke.cattle.io/v1", "kind": "RKEControlPlane", "name": "local", "uid": "uid-local"}}},
+		"type":     "rke.cattle.io/cluster-state",
+		"data":     object{"serverToken": b64("token1"), "agentToken": b64("token1")},
+	})
+	f.add("users.management.cattle.io", "management.cattle.io/v3", "User", "", "user-8m2kd", object{
+		"metadata":           object{"labels": labels("authz.management.cattle.io/bootstrapping", "admin-user")},
+		"username":           "admin",
+		"mustChangePassword": false,
+	})
+	f.add("users.management.cattle.io", "management.cattle.io/v3", "User", "", "user-bob", object{"username": "bob"})
+	f.add("secrets", "v1", "Secret", "cattle-local-user-passwords", "user-8m2kd", object{
+		"metadata": object{"annotations": labels("cattle.io/password-hash", "pbkdf2sha3512")},
+		"type":     "Opaque",
+		"data":     object{"password": b64("derived-key-of-the-admin-password"), "salt": b64("salt-of-the-admin-password")},
+	})
+	f.add("secrets", "v1", "Secret", "cattle-system", "tls-rancher-internal-ca", object{
+		"type": "kubernetes.io/tls",
+		"data": object{"tls.crt": b64("-----BEGIN CERTIFICATE-----\nrancher CA\n-----END CERTIFICATE-----\n"), "tls.key": b64("rancher CA key")},
+	})
+	f.add("clusters.management.cattle.io", "management.cattle.io/v3", "Cluster", "", "local", object{"status": object{"provider": "rke2"}})
+	f.add("ingresses", "networking.k8s.io/v1", "Ingress", "cattle-system", "rancher-expose", object{})
+	f.add("apiservices", "apiregistration.k8s.io/v1", "APIService", "", "v1.ext.cattle.io", object{})
+	for _, s := range []string{"rancher", "rancher-internal", "imperative-api-extension"} {
+		f.add("services", "v1", "Service", "cattle-system", s, object{})
+	}
+	for _, p := range []string{"system-agent-upgrader", "system-agent-upgrader-windows"} {
+		f.add(plans, "upgrade.cattle.io/v1", "Plan", "cattle-system", p, object{"spec": object{}})
+	}
+	f.add("secrets", "v1", "Secret", "cattle-system", "stv-aggregation", object{"type": "Opaque"})
+	f.add("validatingwebhookconfigurations", "admissionregistration.k8s.io/v1", "ValidatingWebhookConfiguration", "", "rancher.cattle.io", object{})
+	f.add("mutatingwebhookconfigurations", "admissionregistration.k8s.io/v1", "MutatingWebhookConfiguration", "", "rancher.cattle.io", object{})
+	f.add(helmReleases, "helm/v3", "Release", "cattle-system", "rancher-webhook", object{"values": object{}})
+	f.add(tlsStores, "traefik.io/v1alpha1", "TLSStore", "cattle-system", "default", object{
+		"spec": object{"defaultCertificate": object{"secretName": "tls-rancher-internal"}}})
+	return f
+}
+
+// harvesterCluster is a cluster of this release, which never had the embedded Rancher.
+func harvesterCluster(t *testing.T) *fixture {
+	f := newFixture(t)
+	f.types()
+	chart := f.object(t, managedCharts, "fleet-local", "harvester")
+	mapAt(chart, "spec")["version"] = targetChartVersion
+	f.put(managedCharts, chart)
+	f.add("ingresses", "networking.k8s.io/v1", "Ingress", "harvester-system", "harvester", object{})
+	f.add(tlsStores, "traefik.io/v1alpha1", "TLSStore", "cattle-system", "default", object{
+		"spec": object{"defaultCertificate": object{"secretName": "tls-harvester-ingress"}}})
+	return f
+}
+
+func TestPreflightRecordsBaselineAndTakesSnapshot(t *testing.T) {
+	f := rancherCluster(t)
+
+	out := f.mustRun(t, "migrate_rancher_preflight")
+
+	record := f.object(t, "configmaps", "harvester-system", "harvester-rancher-migration")
+	data := mapAt(record, "data")
+	assert.Equal(t, upgradeName, data["upgrade"])
+	assert.Equal(t, "false", data["externalRancher"])
+	assert.Equal(t, strings.Join([]string{
+		"etcd/node-1-6c1a/id\t8e9e05c52164694d",
+		"etcd/node-2-0b7e/id\t91bc3c398fb3c146",
+		"node/node-1/uid\tuid-node-1",
+		"node/node-2/uid\tuid-node-2",
+		"node/node-3/uid\tuid-node-3",
+		"node/witness/uid\tuid-witness",
+		"vmi/default/vm-1/uid\tuid-vm-1",
+	}, "\n"), data["baseline"], out)
+	assert.Equal(t, "pre-upgrade-"+upgradeName, data["etcdSnapshot"])
+
+	// One snapshot, on the first control-plane node, from a Plan that is gone afterwards.
+	assert.Equal(t, []string{"harvester-etcd-snapshot ran on node-1"}, f.nodeActions(t))
+	assert.False(t, f.exists(plans, "cattle-system", "harvester-etcd-snapshot"))
+	var created object
+	for _, c := range f.changes(t) {
+		if c.Resource == plans && c.Verb == "create" {
+			require.NoError(t, json.Unmarshal(c.Body, &created))
+		}
+	}
+	spec := mapAt(created, "spec")
+	assert.Equal(t, "registry.suse.com/bci/bci-base:16.0", mapAt(spec, "upgrade")["image"])
+	assert.Contains(t, mapAt(spec, "upgrade")["args"].([]any)[0], "etcd-snapshot save --name pre-upgrade-"+upgradeName)
+
+	// The preflight reads only: its changes are the record and the snapshot Plan.
+	for _, c := range f.changes(t) {
+		assert.Contains(t, []string{"configmaps/harvester-rancher-migration", plans + "/harvester-etcd-snapshot"},
+			c.Resource+"/"+c.Name, "unexpected change %s %s %s/%s", c.Verb, c.Resource, c.Namespace, c.Name)
+	}
+}
+
+func TestPreflightAbortsBeforeAnyChange(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		break_ func(f *fixture)
+		reason string
+	}{
+		{"a plan is running", func(f *fixture) {
+			s := f.object(t, "secrets", "fleet-local", "custom-2-machine-plan")
+			mapAt(s, "data")["plan-state"] = b64("in-progress")
+			f.put("secrets", s)
+		}, `plan Secret fleet-local/custom-2-machine-plan has not applied its plan (plan-state "in-progress")`},
+		{"a plan from an older agent is not applied", func(f *fixture) {
+			s := f.object(t, "secrets", "fleet-local", "custom-3-machine-plan")
+			delete(mapAt(s, "data"), "plan-state")
+			mapAt(s, "data")["appliedPlan"] = b64("older plan")
+			f.put("secrets", s)
+		}, `plan Secret fleet-local/custom-3-machine-plan has not applied its plan (plan-state "")`},
+		{"a drain hook waits", func(f *fixture) {
+			s := f.object(t, "secrets", "fleet-local", "custom-1-machine-plan")
+			mapAt(mapAt(s, "metadata"), "annotations")["rke.cattle.io/pre-drain"] = "{}"
+			f.put("secrets", s)
+		}, "plan Secret fleet-local/custom-1-machine-plan has a drain hook that nothing acknowledged"},
+		{"an etcd member is being removed", func(f *fixture) {
+			n := f.object(t, "nodes", "", "node-3")
+			mapAt(mapAt(n, "metadata"), "annotations")["etcd.rke2.cattle.io/remove"] = "true"
+			f.put("nodes", n)
+		}, "node node-3 has a pending etcd member removal"},
+		{"a node is being promoted", func(f *fixture) {
+			n := f.object(t, "nodes", "", "node-2")
+			mapAt(mapAt(n, "metadata"), "annotations")["harvesterhci.io/promote-status"] = "running"
+			f.put("nodes", n)
+		}, "node node-2 is being promoted"},
+		{"Rancher runs a helm operation", func(f *fixture) {
+			f.add("pods", "v1", "Pod", "cattle-system", "helm-operation-x2k9", object{"status": object{"phase": "Running"}})
+		}, "Rancher runs the helm operation cattle-system/helm-operation-x2k9"},
+		{"certificates are rotating", func(f *fixture) {
+			cp := f.object(t, "rkecontrolplanes.rke.cattle.io", "fleet-local", "local")
+			mapAt(mapAt(cp, "spec"), "rotateCertificates")["generation"] = float64(3)
+			f.put("rkecontrolplanes.rke.cattle.io", cp)
+		}, "RKEControlPlane fleet-local/local is rotating certificates"},
+		{"encryption keys are rotating", func(f *fixture) {
+			cp := f.object(t, "rkecontrolplanes.rke.cattle.io", "fleet-local", "local")
+			mapAt(cp, "spec")["rotateEncryptionKeys"] = object{"generation": float64(1)}
+			f.put("rkecontrolplanes.rke.cattle.io", cp)
+		}, "RKEControlPlane fleet-local/local is rotating encryption keys"},
+		{"a machine is not running", func(f *fixture) {
+			m := f.object(t, "machines.cluster.x-k8s.io", "fleet-local", "custom-4")
+			mapAt(m, "status")["phase"] = "Provisioning"
+			f.put("machines.cluster.x-k8s.io", m)
+		}, "Machine fleet-local/custom-4 is Provisioning, not Running"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := rancherCluster(t)
+			tc.break_(f)
+
+			out, err := f.script(t, "migrate_rancher_preflight")
+
+			require.Error(t, err, out)
+			assert.Contains(t, out, "preflight: "+tc.reason)
+			assert.Contains(t, out, "nothing was changed")
+			assert.Empty(t, f.changes(t))
+			assert.Empty(t, f.nodeActions(t))
+		})
+	}
+}
+
+func TestPreflightRerunTakesNoSecondSnapshot(t *testing.T) {
+	f := rancherCluster(t)
+	f.mustRun(t, "migrate_rancher_preflight")
+	record := f.object(t, "configmaps", "harvester-system", "harvester-rancher-migration")
+	first := len(f.changes(t))
+
+	// The migration's own changes would fail the checks on a rerun, so the record skips them.
+	n := f.object(t, "nodes", "", "node-2")
+	mapAt(mapAt(n, "metadata"), "annotations")["harvesterhci.io/promote-status"] = "running"
+	f.put("nodes", n)
+	f.mustRun(t, "migrate_rancher_preflight")
+
+	assert.Equal(t, record, f.object(t, "configmaps", "harvester-system", "harvester-rancher-migration"))
+	assert.Equal(t, []string{"harvester-etcd-snapshot ran on node-1"}, f.nodeActions(t), "the node ran the snapshot once")
+	for _, c := range f.changesSince(t, first) {
+		assert.Equal(t, plans, c.Resource, "a rerun only reapplies the snapshot Plan: %s %s/%s", c.Verb, c.Namespace, c.Name)
+	}
+}
+
+func TestPreflightRecordsExternalRancher(t *testing.T) {
+	f := rancherCluster(t)
+	f.add("deployments", "apps/v1", "Deployment", "cattle-system", "cattle-cluster-agent", object{})
+
+	f.mustRun(t, "migrate_rancher_preflight")
+
+	assert.Equal(t, "true", mapAt(f.object(t, "configmaps", "harvester-system", "harvester-rancher-migration"), "data")["externalRancher"])
+}
+
+func TestPreflightBaselineWithoutEtcdctl(t *testing.T) {
+	f := rancherCluster(t)
+	f.setFlag("etcdctl-fails", "")
+
+	out := f.mustRun(t, "migrate_rancher_preflight")
+
+	assert.Contains(t, out, "cannot list the etcd members")
+	assert.NotContains(t, mapAt(f.object(t, "configmaps", "harvester-system", "harvester-rancher-migration"), "data")["baseline"], "etcd/")
+}
+
+func TestPreflightFailsWhenTheSnapshotDoesNotRun(t *testing.T) {
+	f := rancherCluster(t)
+	f.setFlag("suc-stopped", "")
+
+	out, err := f.script(t, "MIGRATION_POLL_SECONDS=100; migrate_rancher_preflight")
+
+	require.Error(t, err)
+	assert.Contains(t, out, "Plan cattle-system/harvester-etcd-snapshot did not finish in 600s on: node-1")
+}
+
+func TestPreflightWithoutRancher(t *testing.T) {
+	f := harvesterCluster(t)
+
+	out := f.mustRun(t, "migrate_rancher_preflight")
+
+	assert.Contains(t, out, "no embedded Rancher")
+	assert.Empty(t, f.changes(t))
+}

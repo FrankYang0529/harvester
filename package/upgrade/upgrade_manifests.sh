@@ -4,6 +4,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 UPGRADE_TMP_DIR="/tmp/upgrade"
 
 source $SCRIPT_DIR/lib.sh
+source $SCRIPT_DIR/migrate_rancher.sh
 
 # The default RKE2 failurePolicy is `reinstall`.
 # Recreating the NAD CRD can cause all VM networking to be lost.
@@ -1662,32 +1663,40 @@ annotate_management_cluster_provisioning_administrated() {
   kubectl annotate clusters.management.cattle.io local provisioning.cattle.io/administrated=true --overwrite
 }
 
-wait_repo
-detect_repo
-detect_upgrade
-pre_upgrade_manifest
-preserve_overcommit_config
-pause_all_charts
-disable_kubevirt_workload_live_migration
-apply_tls_internal_cn_allowed_services_setting
-annotate_management_cluster_provisioning_administrated
-upgrade_rancher
-patch_local_cluster_details
-update_local_rke_state_secret
-migrate_longhorn_v1beta1_crds
-upgrade_harvester_cluster_repo
-ensure_ingress_class_name
-apply_extra_nonversion_manifests
-upgrade_harvester
-sync_containerd_registry_to_rancher
-wait_longhorn_upgrade
-reuse_vlan_cn
-upgrade_monitoring
-upgrade_logging_event_audit
-apply_extra_manifests
-upgrade_addons
-upgrade_harvester_csi_rbac
-# wait fleet bundles upto 90 seconds
-wait_for_fleet_bundles 9
-# ingress will be swapped during the pre drain stage but we can apply traefik default config here
-patch_rke2_traefik_config
+main() {
+  wait_repo
+  detect_repo
+  detect_upgrade
+  migrate_rancher_preflight
+  pre_upgrade_manifest
+  preserve_overcommit_config
+  pause_all_charts
+  disable_kubevirt_workload_live_migration
+  apply_tls_internal_cn_allowed_services_setting
+  annotate_management_cluster_provisioning_administrated
+  upgrade_rancher
+  patch_local_cluster_details
+  update_local_rke_state_secret
+  migrate_longhorn_v1beta1_crds
+  upgrade_harvester_cluster_repo
+  ensure_ingress_class_name
+  apply_extra_nonversion_manifests
+  upgrade_harvester
+  sync_containerd_registry_to_rancher
+  wait_longhorn_upgrade
+  reuse_vlan_cn
+  upgrade_monitoring
+  upgrade_logging_event_audit
+  apply_extra_manifests
+  upgrade_addons
+  upgrade_harvester_csi_rbac
+  # wait fleet bundles upto 90 seconds
+  wait_for_fleet_bundles 9
+  # ingress will be swapped during the pre drain stage but we can apply traefik default config here
+  patch_rke2_traefik_config
+}
+
+# Run only when executed, so that tests can source this file.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main
+fi

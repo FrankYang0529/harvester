@@ -41,6 +41,7 @@ COPY harvester-installer /usr/local/bin/harvester-installer
 COPY do_upgrade_node.sh /usr/local/bin/
 COPY upgrade_node.sh /usr/local/bin/
 COPY upgrade_manifests.sh /usr/local/bin/
+COPY migrate_rancher.sh /usr/local/bin/
 COPY lib.sh /usr/local/bin
 COPY extra_manifests /usr/local/share/extra_manifests
 COPY migrations /usr/local/share/migrations

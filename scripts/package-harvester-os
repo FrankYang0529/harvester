@@ -86,6 +86,25 @@ rancherSystemDefaultRegistry: '${rancher_system_default_registry}'
 harvesterSystemDefaultRegistry: '${harvester_system_default_registry}'
 EOF
 
+# An upgrade from v1.9.x, the last release with the embedded Rancher, runs the
+# prepare step of v1.9.x against this file, and that lib.sh exits when any of
+# these keys is missing. The values are the Rancher v2.15.3 that v1.9.x runs, so
+# its prepare step behaves as on an upgrade that keeps Rancher. Nothing in this
+# release reads them.
+cat >> harvester-release.yaml <<EOF
+rancher: v2.15.3
+rancherDependencies:
+  fleet:
+    chart: 110.0.3+up0.16.3
+    app: "0.16.3"
+  fleet-crd:
+    chart: 110.0.3+up0.16.3
+    app: "0.16.3"
+  rancher-webhook:
+    chart: 110.0.4+up0.11.4
+    app: "0.11.4"
+EOF
+
 # Collect all the previous versions' image lists
 ${SCRIPTS_DIR}/archive-images-lists.sh "${TOP_DIR}/../harvester/package/upgrade-matrix.yaml" "${IMAGES_LISTS_DIR}" "${RANCHERD_IMAGES_DIR}" "${BUNDLE_DIR}/harvester/images-lists-archive" "${ARCH}"
 

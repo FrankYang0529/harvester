@@ -1,0 +1,895 @@
+package manifeststest
+
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+
+	"sigs.k8s.io/yaml"
+)
+
+// The test binary doubles as kubectl, helm and curl for the scripts under test. TestMain runs the
+// fake when the binary starts under one of those names with stateEnv set. The fake cluster keeps
+// each object as a JSON file under the state directory, logs every change, and plays the
+// controllers that the scripts wait for:
+//   - SUC records a Plan's hash and labels each node that the Plan selects;
+//   - fleet reports a ManagedChart as deployed and renders the Ingress of the harvester chart;
+//   - Harvester's setting controller points the TLSStore at its certificate;
+//   - a Deployment scaled to 0 loses its pods.
+const stateEnv = "FAKE_CLUSTER_STATE"
+
+var resourceAliases = map[string]string{
+	"apiservice":                         "apiservices",
+	"apiservices.apiregistration.k8s.io": "apiservices",
+	"cm":                                 "configmaps",
+	"configmap":                          "configmaps",
+	"crd":                                "customresourcedefinitions",
+	"deploy":                             "deployments",
+	"deployment":                         "deployments",
+	"deployments.apps":                   "deployments",
+	"ingress":                            "ingresses",
+	"ingresses.networking.k8s.io":        "ingresses",
+	"managedchart":                       "managedcharts.management.cattle.io",
+	"managedcharts":                      "managedcharts.management.cattle.io",
+	"mutatingwebhookconfiguration":       "mutatingwebhookconfigurations",
+	"namespace":                          "namespaces",
+	"node":                               "nodes",
+	"ns":                                 "namespaces",
+	"pod":                                "pods",
+	"sc":                                 "storageclasses",
+	"secret":                             "secrets",
+	"service":                            "services",
+	"setting.harvesterhci.io":            "settings.harvesterhci.io",
+	"setting.longhorn.io":                "settings.longhorn.io",
+	"storageclass":                       "storageclasses",
+	"svc":                                "services",
+	"validatingwebhookconfiguration":     "validatingwebhookconfigurations",
+}
+
+// kindResources maps "group/Kind" of a manifest to its resource.
+var kindResources = map[string]string{
+	"/ConfigMap":                        "configmaps",
+	"/Secret":                           "secrets",
+	"/Service":                          "services",
+	"apps/Deployment":                   "deployments",
+	"management.cattle.io/ManagedChart": "managedcharts.management.cattle.io",
+	"networking.k8s.io/Ingress":         "ingresses",
+	"upgrade.cattle.io/Plan":            "plans.upgrade.cattle.io",
+}
+
+var clusterScoped = map[string]bool{
+	"apiservices":                     true,
+	"clusters.management.cattle.io":   true,
+	"customresourcedefinitions":       true,
+	"mutatingwebhookconfigurations":   true,
+	"namespaces":                      true,
+	"nodes":                           true,
+	"settings.harvesterhci.io":        true,
+	"storageclasses":                  true,
+	"users.management.cattle.io":      true,
+	"validatingwebhookconfigurations": true,
+}
+
+const (
+	helmReleases  = "helmreleases"
+	tlsStores     = "tlsstores.traefik.io"
+	managedCharts = "managedcharts.management.cattle.io"
+	plans         = "plans.upgrade.cattle.io"
+)
+
+type object = map[string]any
+
+type fakeCluster struct {
+	dir string
+}
+
+// mutation is one line of the change log.
+type mutation struct {
+	Tool      string          `json:"tool"`
+	Verb      string          `json:"verb"`
+	Resource  string          `json:"resource"`
+	Namespace string          `json:"namespace,omitempty"`
+	Name      string          `json:"name"`
+	Args      []string        `json:"args"`
+	Body      json.RawMessage `json:"body,omitempty"`
+}
+
+func canonical(resource string) string {
+	if r, ok := resourceAliases[resource]; ok {
+		return r
+	}
+	return resource
+}
+
+func (c *fakeCluster) objectPath(resource, namespace, name string) string {
+	if clusterScoped[resource] || namespace == "" {
+		namespace = "_"
+	}
+	return filepath.Join(c.dir, "objects", resource, namespace, name+".json")
+}
+
+func (c *fakeCluster) installed(resource string) bool {
+	_, err := os.Stat(filepath.Join(c.dir, "types", resource))
+	return err == nil
+}
+
+func (c *fakeCluster) install(resource string) {
+	must(os.MkdirAll(filepath.Join(c.dir, "types"), 0o755))
+	must(os.WriteFile(filepath.Join(c.dir, "types", resource), nil, 0o644))
+}
+
+func (c *fakeCluster) get(resource, namespace, name string) (object, bool) {
+	b, err := os.ReadFile(c.objectPath(resource, namespace, name))
+	if err != nil {
+		return nil, false
+	}
+	obj := object{}
+	must(json.Unmarshal(b, &obj))
+	return obj, true
+}
+
+func (c *fakeCluster) put(resource string, obj object) {
+	c.install(resource)
+	meta := mapAt(obj, "metadata")
+	p := c.objectPath(resource, str(meta["namespace"]), str(meta["name"]))
+	must(os.MkdirAll(filepath.Dir(p), 0o755))
+	b, err := json.MarshalIndent(obj, "", "  ")
+	must(err)
+	must(os.WriteFile(p, b, 0o644))
+}
+
+func (c *fakeCluster) remove(resource, namespace, name string) bool {
+	return os.Remove(c.objectPath(resource, namespace, name)) == nil
+}
+
+func (c *fakeCluster) list(resource, namespace string) []object {
+	root := filepath.Join(c.dir, "objects", resource)
+	var dirs []string
+	if namespace != "" && !clusterScoped[resource] {
+		dirs = []string{filepath.Join(root, namespace)}
+	} else {
+		entries, _ := os.ReadDir(root)
+		for _, e := range entries {
+			dirs = append(dirs, filepath.Join(root, e.Name()))
+		}
+	}
+	var items []object
+	for _, d := range dirs {
+		files, _ := filepath.Glob(filepath.Join(d, "*.json"))
+		sort.Strings(files)
+		for _, f := range files {
+			b, err := os.ReadFile(f)
+			must(err)
+			obj := object{}
+			must(json.Unmarshal(b, &obj))
+			items = append(items, obj)
+		}
+	}
+	return items
+}
+
+// record logs a change. It fails the change instead when the change is the one that the file
+// fail-at names, counting from 1, which is how the tests crash a script at a chosen point.
+func (c *fakeCluster) record(m mutation) error {
+	countFile := filepath.Join(c.dir, "mutation-count")
+	b, _ := os.ReadFile(countFile)
+	count, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	count++
+	must(os.WriteFile(countFile, []byte(strconv.Itoa(count)), 0o644))
+	if b, err := os.ReadFile(filepath.Join(c.dir, "fail-at")); err == nil {
+		if n, _ := strconv.Atoi(strings.TrimSpace(string(b))); n == count {
+			return fmt.Errorf("injected failure at change %d", count)
+		}
+	}
+	line, err := json.Marshal(m)
+	must(err)
+	f, err := os.OpenFile(filepath.Join(c.dir, "mutations.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	must(err)
+	defer f.Close()
+	_, err = f.Write(append(line, '\n'))
+	must(err)
+	return nil
+}
+
+func (c *fakeCluster) nodeAction(format string, args ...any) {
+	f, err := os.OpenFile(filepath.Join(c.dir, "node-actions.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	must(err)
+	defer f.Close()
+	_, err = fmt.Fprintf(f, format+"\n", args...)
+	must(err)
+}
+
+func (c *fakeCluster) flag(name string) bool {
+	_, err := os.Stat(filepath.Join(c.dir, "flags", name))
+	return err == nil
+}
+
+func (c *fakeCluster) setFlag(name, value string) {
+	must(os.MkdirAll(filepath.Join(c.dir, "flags"), 0o755))
+	must(os.WriteFile(filepath.Join(c.dir, "flags", name), []byte(value), 0o644))
+}
+
+func (c *fakeCluster) flagValue(name string) string {
+	b, _ := os.ReadFile(filepath.Join(c.dir, "flags", name))
+	return string(b)
+}
+
+// runFake is the entry point of the fake tools.
+func runFake(dir, tool string, args []string) int {
+	c := &fakeCluster{dir: dir}
+	f, err := os.OpenFile(filepath.Join(dir, "calls.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err == nil {
+		fmt.Fprintf(f, "%s %s\n", tool, strings.Join(args, " "))
+		f.Close()
+	}
+	var out string
+	switch tool {
+	case "kubectl":
+		out, err = c.kubectl(args)
+	case "helm":
+		out, err = c.helm(args)
+	case "curl":
+		return c.curl(args)
+	default:
+		err = fmt.Errorf("unknown tool %s", tool)
+	}
+	fmt.Print(out)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+type kubectlArgs struct {
+	pos            []string
+	namespace      string
+	all            bool
+	output         string
+	ignoreNotFound bool
+	files          []string
+	patchType      string
+	patch          string
+	patchFile      string
+	replicas       string
+	dryRun         string
+}
+
+func parseKubectl(args []string) (*kubectlArgs, error) {
+	k := &kubectlArgs{}
+	value := func(i *int, a string) string {
+		if v, ok := strings.CutPrefix(a, "="); ok {
+			return v
+		}
+		*i++
+		if *i < len(args) {
+			return args[*i]
+		}
+		return ""
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			return k, nil
+		case a == "-n" || strings.HasPrefix(a, "--namespace"):
+			k.namespace = value(&i, strings.TrimPrefix(strings.TrimPrefix(a, "--namespace"), "-n"))
+		case a == "-A" || a == "--all-namespaces":
+			k.all = true
+		case a == "-o" || strings.HasPrefix(a, "--output"):
+			k.output = value(&i, strings.TrimPrefix(strings.TrimPrefix(a, "--output"), "-o"))
+		case strings.HasPrefix(a, "-o"):
+			k.output = strings.TrimPrefix(strings.TrimPrefix(a, "-o"), "=")
+		case a == "--ignore-not-found" || a == "--ignore-not-found=true":
+			k.ignoreNotFound = true
+		case a == "-f" || strings.HasPrefix(a, "--filename"):
+			k.files = append(k.files, value(&i, strings.TrimPrefix(strings.TrimPrefix(a, "--filename"), "-f")))
+		case strings.HasPrefix(a, "--type"):
+			k.patchType = value(&i, strings.TrimPrefix(a, "--type"))
+		case strings.HasPrefix(a, "--patch-file"):
+			k.patchFile = value(&i, strings.TrimPrefix(a, "--patch-file"))
+		case a == "-p" || strings.HasPrefix(a, "--patch"):
+			k.patch = value(&i, strings.TrimPrefix(strings.TrimPrefix(a, "--patch"), "-p"))
+		case strings.HasPrefix(a, "--replicas"):
+			k.replicas = value(&i, strings.TrimPrefix(a, "--replicas"))
+		case strings.HasPrefix(a, "--dry-run"):
+			k.dryRun = strings.TrimPrefix(a, "--dry-run=")
+		case a == "--overwrite" || a == "--overwrite=true" || a == "--wait" || a == "--wait=true":
+		case strings.HasPrefix(a, "-"):
+			return nil, fmt.Errorf("fake kubectl: unsupported flag %s", a)
+		default:
+			k.pos = append(k.pos, a)
+		}
+	}
+	return k, nil
+}
+
+// target splits "resource name..." or "resource/name" positional arguments.
+func target(pos []string) (string, []string) {
+	if len(pos) == 0 {
+		return "", nil
+	}
+	if r, n, ok := strings.Cut(pos[0], "/"); ok {
+		return canonical(r), []string{n}
+	}
+	return canonical(pos[0]), pos[1:]
+}
+
+func (c *fakeCluster) kubectl(args []string) (string, error) {
+	k, err := parseKubectl(args)
+	if err != nil {
+		return "", err
+	}
+	if len(k.pos) == 0 {
+		return "", fmt.Errorf("fake kubectl: no verb")
+	}
+	verb := k.pos[0]
+	resource, names := target(k.pos[1:])
+	switch verb {
+	case "get":
+		return c.kubectlGet(k, k.pos[1], resource, names)
+	case "create", "replace", "apply":
+		return c.kubectlWrite(verb, k, args)
+	case "patch":
+		return c.kubectlPatch(k, resource, names, args)
+	case "annotate", "label":
+		if k.dryRun == "server" {
+			return c.dryRunUpdate()
+		}
+		return c.kubectlMeta(verb, k, resource, names, args)
+	case "delete":
+		return c.kubectlDelete(k, resource, names, args)
+	case "scale":
+		return c.kubectlScale(k, resource, names, args)
+	case "exec":
+		if _, ok := c.get("pods", k.namespace, k.pos[1]); !ok {
+			return "", fmt.Errorf("Error from server (NotFound): pods %q not found", k.pos[1])
+		}
+		if c.flag("etcdctl-fails") {
+			return "", fmt.Errorf("etcdctl: connection refused")
+		}
+		return c.flagValue("etcd-members"), nil
+	}
+	return "", fmt.Errorf("fake kubectl: unsupported verb %s", verb)
+}
+
+func (c *fakeCluster) kubectlGet(k *kubectlArgs, typed, resource string, names []string) (string, error) {
+	if !c.installed(resource) {
+		return "", fmt.Errorf("error: the server doesn't have a resource type %q", typed)
+	}
+	if len(names) == 0 {
+		namespace := k.namespace
+		if k.all {
+			namespace = ""
+		}
+		items := c.list(resource, namespace)
+		if items == nil {
+			items = []object{}
+		}
+		return format(k.output, object{"apiVersion": "v1", "kind": "List", "items": items}, resource)
+	}
+	obj, ok := c.get(resource, k.namespace, names[0])
+	if !ok {
+		if k.ignoreNotFound {
+			return "", nil
+		}
+		return "", fmt.Errorf("Error from server (NotFound): %s %q not found", resource, names[0])
+	}
+	return format(k.output, obj, resource)
+}
+
+func format(output string, obj object, resource string) (string, error) {
+	switch {
+	case output == "json" || output == "yaml": // JSON is YAML too.
+		b, err := json.MarshalIndent(obj, "", "  ")
+		return string(b) + "\n", err
+	case strings.HasPrefix(output, "jsonpath="):
+		return jsonpath(obj, strings.Trim(strings.TrimPrefix(output, "jsonpath="), "'")), nil
+	case output == "name":
+		return resource + "/" + str(mapAt(obj, "metadata")["name"]) + "\n", nil
+	case output == "":
+		return "NAME\n" + str(mapAt(obj, "metadata")["name"]) + "\n", nil
+	}
+	return "", fmt.Errorf("fake kubectl: unsupported output %s", output)
+}
+
+// jsonpath evaluates the {.a.b} expressions of kubectl, without filters.
+func jsonpath(obj object, expr string) string {
+	path := strings.TrimSuffix(strings.TrimPrefix(expr, "{."), "}")
+	var cur any = obj
+	for _, key := range strings.Split(path, ".") {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return ""
+		}
+		cur = m[key]
+	}
+	switch v := cur.(type) {
+	case nil:
+		return ""
+	case string:
+		return v
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	default:
+		b, _ := json.Marshal(v)
+		return string(b)
+	}
+}
+
+func (c *fakeCluster) readManifest(file string) (object, string, error) {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return nil, "", err
+	}
+	j, err := yaml.YAMLToJSON(b)
+	if err != nil {
+		return nil, "", err
+	}
+	obj := object{}
+	if err := json.Unmarshal(j, &obj); err != nil {
+		return nil, "", err
+	}
+	group, _, _ := strings.Cut(str(obj["apiVersion"]), "/")
+	if !strings.Contains(str(obj["apiVersion"]), "/") {
+		group = ""
+	}
+	resource, ok := kindResources[group+"/"+str(obj["kind"])]
+	if !ok {
+		return nil, "", fmt.Errorf("fake kubectl: unknown kind %s %s", obj["apiVersion"], obj["kind"])
+	}
+	return obj, resource, nil
+}
+
+func (c *fakeCluster) kubectlWrite(verb string, k *kubectlArgs, args []string) (string, error) {
+	if len(k.files) != 1 {
+		return "", fmt.Errorf("fake kubectl %s: want one -f", verb)
+	}
+	obj, resource, err := c.readManifest(k.files[0])
+	if err != nil {
+		return "", err
+	}
+	if !c.installed(resource) {
+		return "", fmt.Errorf("error: resource mapping not found for kind %q", obj["kind"])
+	}
+	meta := mapAt(obj, "metadata")
+	namespace, name := str(meta["namespace"]), str(meta["name"])
+	if namespace == "" && !clusterScoped[resource] {
+		namespace = k.namespace
+		meta["namespace"] = namespace
+	}
+	before, exists := c.get(resource, namespace, name)
+	switch {
+	case verb == "create" && exists:
+		return "", fmt.Errorf("Error from server (AlreadyExists): %s %q already exists", resource, name)
+	case verb == "replace" && !exists:
+		return "", fmt.Errorf("Error from server (NotFound): %s %q not found", resource, name)
+	}
+	after := obj
+	if exists {
+		if verb == "apply" {
+			after = mergePatch(before, obj).(object)
+		} else if status, ok := before["status"]; ok {
+			after["status"] = status
+		}
+		keepServerMeta(before, after)
+	}
+	body, _ := json.Marshal(obj)
+	if err := c.record(mutation{Tool: "kubectl", Verb: verb, Resource: resource, Namespace: namespace, Name: name, Args: args, Body: body}); err != nil {
+		return "", err
+	}
+	c.store(resource, before, after)
+	return fmt.Sprintf("%s/%s %sd\n", resource, name, verb), nil
+}
+
+func (c *fakeCluster) kubectlPatch(k *kubectlArgs, resource string, names []string, args []string) (string, error) {
+	if len(names) != 1 {
+		return "", fmt.Errorf("fake kubectl patch: want one name")
+	}
+	before, ok := c.get(resource, k.namespace, names[0])
+	if !ok {
+		return "", fmt.Errorf("Error from server (NotFound): %s %q not found", resource, names[0])
+	}
+	raw := []byte(k.patch)
+	if k.patchFile != "" {
+		var err error
+		if raw, err = os.ReadFile(k.patchFile); err != nil {
+			return "", err
+		}
+	}
+	j, err := yaml.YAMLToJSON(raw)
+	if err != nil {
+		return "", err
+	}
+	var patch any
+	if err := json.Unmarshal(j, &patch); err != nil {
+		return "", err
+	}
+	if k.patchType != "merge" && k.patchType != "strategic" {
+		return "", fmt.Errorf("fake kubectl patch: unsupported type %q", k.patchType)
+	}
+	if err := c.record(mutation{Tool: "kubectl", Verb: "patch", Resource: resource, Namespace: k.namespace, Name: names[0], Args: args, Body: j}); err != nil {
+		return "", err
+	}
+	c.store(resource, before, mergePatch(deepCopy(before), patch).(object))
+	return fmt.Sprintf("%s/%s patched\n", resource, names[0]), nil
+}
+
+func (c *fakeCluster) kubectlMeta(verb string, k *kubectlArgs, resource string, names []string, args []string) (string, error) {
+	if len(names) < 2 {
+		return "", fmt.Errorf("fake kubectl %s: want a name and key=value", verb)
+	}
+	before, ok := c.get(resource, k.namespace, names[0])
+	if !ok {
+		return "", fmt.Errorf("Error from server (NotFound): %s %q not found", resource, names[0])
+	}
+	field := map[string]string{"annotate": "annotations", "label": "labels"}[verb]
+	values := object{}
+	for _, kv := range names[1:] {
+		key, value, ok := strings.Cut(kv, "=")
+		if !ok {
+			values[strings.TrimSuffix(kv, "-")] = nil
+			continue
+		}
+		values[key] = value
+	}
+	patch := object{"metadata": object{field: values}}
+	body, _ := json.Marshal(patch)
+	if err := c.record(mutation{Tool: "kubectl", Verb: verb, Resource: resource, Namespace: k.namespace, Name: names[0], Args: args, Body: body}); err != nil {
+		return "", err
+	}
+	c.store(resource, before, mergePatch(deepCopy(before), patch).(object))
+	return fmt.Sprintf("%s/%s %sed\n", resource, names[0], verb), nil
+}
+
+func (c *fakeCluster) kubectlDelete(k *kubectlArgs, resource string, names []string, args []string) (string, error) {
+	if !c.installed(resource) {
+		return "", fmt.Errorf("error: the server doesn't have a resource type %q", resource)
+	}
+	out := ""
+	for _, name := range names {
+		if _, ok := c.get(resource, k.namespace, name); !ok {
+			if k.ignoreNotFound {
+				continue
+			}
+			return out, fmt.Errorf("Error from server (NotFound): %s %q not found", resource, name)
+		}
+		if err := c.record(mutation{Tool: "kubectl", Verb: "delete", Resource: resource, Namespace: k.namespace, Name: name, Args: args}); err != nil {
+			return out, err
+		}
+		c.remove(resource, k.namespace, name)
+		out += fmt.Sprintf("%s %q deleted\n", resource, name)
+	}
+	return out, nil
+}
+
+func (c *fakeCluster) kubectlScale(k *kubectlArgs, resource string, names []string, args []string) (string, error) {
+	if resource != "deployments" || len(names) != 1 {
+		return "", fmt.Errorf("fake kubectl scale: want one deployment")
+	}
+	before, ok := c.get(resource, k.namespace, names[0])
+	if !ok {
+		return "", fmt.Errorf("Error from server (NotFound): deployments %q not found", names[0])
+	}
+	replicas, err := strconv.Atoi(k.replicas)
+	if err != nil {
+		return "", fmt.Errorf("fake kubectl scale: bad --replicas %q", k.replicas)
+	}
+	if err := c.record(mutation{Tool: "kubectl", Verb: "scale", Resource: resource, Namespace: k.namespace, Name: names[0], Args: args, Body: []byte(k.replicas)}); err != nil {
+		return "", err
+	}
+	after := deepCopy(before).(object)
+	mapAt(after, "spec")["replicas"] = float64(replicas)
+	c.put(resource, after)
+	if replicas == 0 {
+		for _, pod := range c.list("pods", k.namespace) {
+			if mapAt(mapAt(pod, "metadata"), "labels")["app"] == names[0] {
+				c.remove("pods", k.namespace, str(mapAt(pod, "metadata")["name"]))
+			}
+		}
+	}
+	return fmt.Sprintf("deployment.apps/%s scaled\n", names[0]), nil
+}
+
+// dryRunUpdate answers a server-side dry run of a namespace update, which fails while a webhook
+// configuration points at a rancher-webhook that is gone.
+func (c *fakeCluster) dryRunUpdate() (string, error) {
+	_, release := c.get(helmReleases, "cattle-system", "rancher-webhook")
+	for _, resource := range []string{"validatingwebhookconfigurations", "mutatingwebhookconfigurations"} {
+		if _, ok := c.get(resource, "", "rancher.cattle.io"); ok && !release {
+			return "", fmt.Errorf("Error from server (InternalError): failed calling webhook \"rancher.cattle.io.namespaces\": service \"rancher-webhook\" not found")
+		}
+	}
+	return "namespace/default labeled (server dry run)\n", nil
+}
+
+// store writes an object and lets the fake controllers react to the change.
+func (c *fakeCluster) store(resource string, before, after object) {
+	meta := mapAt(after, "metadata")
+	if meta["uid"] == nil {
+		meta["uid"] = fmt.Sprintf("uid-%s-%s", strings.ReplaceAll(resource, ".", "-"), meta["name"])
+	}
+	if !reflect.DeepEqual(before["spec"], after["spec"]) || before == nil {
+		gen, _ := meta["generation"].(float64)
+		meta["generation"] = gen + 1
+	}
+	c.put(resource, after)
+	switch resource {
+	case managedCharts:
+		c.fleet(after)
+	case plans:
+		c.suc(after)
+	case "settings.harvesterhci.io":
+		c.settingController(before, after)
+	}
+}
+
+// fleet deploys a ManagedChart at once. The harvester chart of the target version has the
+// Ingress that its ingress.enabled value turns on, which is true by default.
+func (c *fakeCluster) fleet(chart object) {
+	meta := mapAt(chart, "metadata")
+	status := mapAt(chart, "status")
+	status["observedGeneration"] = meta["generation"]
+	status["summary"] = object{"ready": float64(1)}
+	status["unavailable"] = float64(0)
+	c.put(managedCharts, chart)
+	spec := mapAt(chart, "spec")
+	if meta["name"] != "harvester" || spec["paused"] == true {
+		return
+	}
+	enabled := false
+	if spec["version"] == c.flagValue("target-chart-version") {
+		enabled = true
+		if v, ok := mapAt(mapAt(spec, "values"), "ingress")["enabled"].(bool); ok {
+			enabled = v
+		}
+	}
+	if !enabled {
+		c.remove("ingresses", "harvester-system", "harvester")
+		return
+	}
+	c.put("ingresses", object{
+		"apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+		"metadata": object{"name": "harvester", "namespace": "harvester-system"},
+	})
+}
+
+// suc runs a Plan on every node it selects that has not run this hash yet, unless the flag
+// suc-stopped is set.
+func (c *fakeCluster) suc(plan object) {
+	if c.flag("suc-stopped") {
+		return
+	}
+	meta, spec := mapAt(plan, "metadata"), mapAt(plan, "spec")
+	b, _ := json.Marshal(spec)
+	hash := fmt.Sprintf("%x", sha256.Sum256(b))[:16]
+	status := mapAt(plan, "status")
+	status["latestHash"] = hash
+	status["latestVersion"] = spec["version"]
+	c.put(plans, plan)
+	label := "plan.upgrade.cattle.io/" + str(meta["name"])
+	selector := mapAt(mapAt(spec, "nodeSelector"), "matchLabels")
+	for _, node := range c.list("nodes", "") {
+		labels := mapAt(mapAt(node, "metadata"), "labels")
+		selected := true
+		for k, v := range selector {
+			if labels[k] != v {
+				selected = false
+			}
+		}
+		if !selected || labels[label] == hash {
+			continue
+		}
+		name := str(mapAt(node, "metadata")["name"])
+		c.nodeAction("%s ran on %s", meta["name"], name)
+		labels[label] = hash
+		c.put("nodes", node)
+	}
+}
+
+// settingController reapplies the TLSStore when the ssl-certificates Setting changes. Only the
+// target version's Harvester points it at tls-harvester-ingress.
+func (c *fakeCluster) settingController(before, after object) {
+	if str(mapAt(after, "metadata")["name"]) != "ssl-certificates" {
+		return
+	}
+	key := "harvesterhci.io/upgrade-patched"
+	if before != nil && mapAt(mapAt(before, "metadata"), "annotations")[key] == mapAt(mapAt(after, "metadata"), "annotations")[key] {
+		return
+	}
+	chart, _ := c.get(managedCharts, "fleet-local", "harvester")
+	if mapAt(chart, "spec")["version"] != c.flagValue("target-chart-version") {
+		return
+	}
+	secret := "tls-harvester-ingress"
+	if str(after["value"]) != "" {
+		secret = "tls-ingress"
+	}
+	c.put(tlsStores, object{
+		"apiVersion": "traefik.io/v1alpha1", "kind": "TLSStore",
+		"metadata": object{"name": "default", "namespace": "cattle-system"},
+		"spec":     object{"defaultCertificate": object{"secretName": secret}},
+	})
+}
+
+func (c *fakeCluster) helm(args []string) (string, error) {
+	var pos []string
+	namespace := ""
+	noHooks := false
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; {
+		case a == "-n" || a == "--namespace":
+			i++
+			namespace = args[i]
+		case a == "--no-hooks":
+			noHooks = true
+		case a == "-a" || a == "--all" || a == "-o" && i+1 < len(args) && args[i+1] == "json":
+			if a == "-o" {
+				i++
+			}
+		case strings.HasPrefix(a, "-"):
+			return "", fmt.Errorf("fake helm: unsupported flag %s", a)
+		default:
+			pos = append(pos, a)
+		}
+	}
+	if len(pos) < 2 {
+		return "", fmt.Errorf("fake helm: want a command and a release")
+	}
+	release := pos[len(pos)-1]
+	obj, ok := c.get(helmReleases, namespace, release)
+	switch strings.Join(pos[:len(pos)-1], " ") {
+	case "status":
+		if !ok {
+			return "", fmt.Errorf("Error: release: not found")
+		}
+		return "STATUS: deployed\n", nil
+	case "get values":
+		if !ok {
+			return "", fmt.Errorf("Error: release: not found")
+		}
+		b, _ := json.Marshal(obj["values"])
+		return string(b) + "\n", nil
+	case "uninstall":
+		if !ok {
+			return "", fmt.Errorf("Error: uninstall: Release not loaded: %s: release: not found", release)
+		}
+		if err := c.record(mutation{Tool: "helm", Verb: "uninstall", Resource: helmReleases, Namespace: namespace, Name: release, Args: args}); err != nil {
+			return "", err
+		}
+		if !noHooks {
+			c.nodeAction("helm ran the hooks of %s/%s", namespace, release)
+		}
+		c.remove(helmReleases, namespace, release)
+		return fmt.Sprintf("release %q uninstalled\n", release), nil
+	}
+	return "", fmt.Errorf("fake helm: unsupported command %v", pos)
+}
+
+// curl answers https://<VIP>/... as traefik would: the backend is the harvester Ingress, else
+// rancher-expose, and the certificate is the TLSStore's default.
+func (c *fakeCluster) curl(args []string) int {
+	var url, writeOut, caFile string
+	insecure := false
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; a {
+		case "-o", "--max-time", "--connect-timeout":
+			i++
+		case "-w", "--write-out":
+			i++
+			writeOut = args[i]
+		case "--cacert":
+			i++
+			caFile = args[i]
+		case "-k", "--insecure":
+			insecure = true
+		case "-s", "-S", "-f", "-L", "-sS", "-sf", "-sSf", "-sfL", "-sSfL":
+		default:
+			url = a
+		}
+	}
+	code := "404"
+	service, _ := c.get("services", "kube-system", "ingress-expose")
+	vip := str(mapAt(service, "spec")["loadBalancerIP"])
+	path, onVIP := strings.CutPrefix(url, "https://"+vip)
+	_, harvester := c.get("ingresses", "harvester-system", "harvester")
+	_, rancher := c.get("ingresses", "cattle-system", "rancher-expose")
+	if !onVIP || (!harvester && !rancher) {
+		fmt.Print(strings.ReplaceAll(writeOut, "%{http_code}", "000"))
+		return 7
+	}
+	if !insecure {
+		store, ok := c.get(tlsStores, "cattle-system", "default")
+		served := "tls-rancher-internal"
+		if ok {
+			served = str(mapAt(mapAt(store, "spec"), "defaultCertificate")["secretName"])
+		}
+		issuers := map[string]string{"tls-rancher-internal": "tls-rancher-internal-ca", "tls-harvester-ingress": "tls-harvester-ingress-ca"}
+		ca, _ := c.get("secrets", "cattle-system", issuers[served])
+		want, _ := base64.StdEncoding.DecodeString(str(mapAt(ca, "data")["tls.crt"]))
+		got, err := os.ReadFile(caFile)
+		if err != nil || len(want) == 0 || string(got) != string(want) {
+			fmt.Print(strings.ReplaceAll(writeOut, "%{http_code}", "000"))
+			return 60
+		}
+	}
+	switch {
+	case path == "/dashboard/" || strings.HasPrefix(path, "/dashboard/"):
+		code = "200"
+	case strings.HasPrefix(path, "/v1/harvester/"):
+		code = "401"
+	}
+	fmt.Print(strings.ReplaceAll(writeOut, "%{http_code}", code))
+	return 0
+}
+
+// mergePatch applies an RFC 7386 JSON merge patch.
+func mergePatch(target, patch any) any {
+	p, ok := patch.(map[string]any)
+	if !ok {
+		return patch
+	}
+	t, ok := target.(map[string]any)
+	if !ok {
+		t = map[string]any{}
+	}
+	for k, v := range p {
+		if v == nil {
+			delete(t, k)
+			continue
+		}
+		t[k] = mergePatch(t[k], v)
+	}
+	return t
+}
+
+func keepServerMeta(before, after object) {
+	bm, am := mapAt(before, "metadata"), mapAt(after, "metadata")
+	for _, key := range []string{"uid", "generation", "creationTimestamp"} {
+		if v, ok := bm[key]; ok {
+			am[key] = v
+		}
+	}
+}
+
+func deepCopy(v any) any {
+	b, err := json.Marshal(v)
+	must(err)
+	var out any
+	must(json.Unmarshal(b, &out))
+	if m, ok := out.(map[string]any); ok {
+		return object(m)
+	}
+	return out
+}
+
+// mapAt returns m[key] as a map, adding an empty one when it is missing.
+func mapAt(m map[string]any, key string) map[string]any {
+	if m == nil {
+		return map[string]any{}
+	}
+	v, ok := m[key].(map[string]any)
+	if !ok {
+		v = map[string]any{}
+		m[key] = v
+	}
+	return v
+}
+
+func str(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
