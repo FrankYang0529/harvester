@@ -10,6 +10,30 @@ cd ${TOP_DIR}
 mkdir -p ${DIST_CHARTS_DIR}
 
 source ${SCRIPTS_DIR}/version
+source ${SCRIPTS_DIR}/version-system-charts
+
+# fetch_system_chart NAME VERSION
+# Downloads the archive that Rancher installs from github.com/rancher/charts,
+# so harvester-cluster-repo serves it and nothing is fetched at install time.
+fetch_system_chart()
+{
+  local name=$1
+  local version=$2
+  local archive="${DIST_CHARTS_DIR}/${name}-${version}.tgz"
+  local chart_version
+
+  curl -fsSL -o "${archive}" \
+    "https://raw.githubusercontent.com/rancher/charts/${SYSTEM_CHARTS_BRANCH}/assets/${name}/${name}-${version}.tgz"
+  chart_version=$(tar -xzOf "${archive}" "${name}/Chart.yaml" | yq e '.version' -)
+  if [[ "${chart_version}" != "${version}" ]]; then
+    echo "${archive} holds ${name} ${chart_version}, expected ${version}" >&2
+    exit 1
+  fi
+}
+
 ${SCRIPTS_DIR}/patch-harvester ${TOP_DIR}
 helm package ${TOP_DIR}/deploy/charts/harvester -d ${DIST_CHARTS_DIR}
 helm package ${TOP_DIR}/deploy/charts/harvester-crd -d ${DIST_CHARTS_DIR}
+helm package ${TOP_DIR}/deploy/charts/harvester-managedchart-controller -d ${DIST_CHARTS_DIR}
+fetch_system_chart fleet-crd "${FLEET_CHART_VERSION}"
+fetch_system_chart fleet "${FLEET_CHART_VERSION}"

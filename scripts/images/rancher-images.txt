@@ -1,3 +1,5 @@
+# Harvester deploys fleet itself from harvester-cluster-repo. Keep the fleet and
+# fleet-agent images when the Rancher images go away.
 rancher/cluster-api-controller:v1.13.3
 rancher/fleet-agent:v0.16.3
 rancher/fleet:v0.16.3

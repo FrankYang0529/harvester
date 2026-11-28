@@ -17,6 +17,7 @@ echo "Harvester eventrouter image: ${HARVESTER_EVENTROUTER_IMAGE_REPOSITORY}:${H
 source ${SCRIPTS_DIR}/version
 source ${SCRIPTS_DIR}/version-rke2
 source ${SCRIPTS_DIR}/version-rancher
+source ${SCRIPTS_DIR}/version-system-charts
 source ${SCRIPTS_DIR}/lib/image
 
 echo "Installer version: ${VERSION}"
@@ -26,6 +27,7 @@ echo "Rancher version: ${RANCHER_VERSION}"
 echo "Rancher monitoring version: ${MONITORING_VERSION}"
 echo "Rancher logging version: ${LOGGING_VERSION}"
 echo "Kubeovn operator version: ${KUBEOVN_OPERATOR_CHART_VERSION}"
+echo "Fleet chart version: ${FLEET_CHART_VERSION}"
 echo "The ARCH is: ${ARCH}"
 
 mkdir -p bin
@@ -47,7 +49,8 @@ LINKFLAGS="-X github.com/harvester/harvester/pkg/installer/config.RKE2Version=$R
            -X github.com/harvester/harvester/pkg/installer/config.HarvesterChartVersion=$CHART_VERSION
            -X github.com/harvester/harvester/pkg/installer/config.MonitoringChartVersion=$MONITORING_VERSION
            -X github.com/harvester/harvester/pkg/installer/config.LoggingChartVersion=$LOGGING_VERSION
-           -X github.com/harvester/harvester/pkg/installer/config.KubeovnOperatorChartVersion=$KUBEOVN_OPERATOR_CHART_VERSION"
+           -X github.com/harvester/harvester/pkg/installer/config.KubeovnOperatorChartVersion=$KUBEOVN_OPERATOR_CHART_VERSION
+           -X github.com/harvester/harvester/pkg/installer/config.FleetChartVersion=$FLEET_CHART_VERSION"
 
 OTHER_COMPILERFLAGS=""
 OTHER_LINKFLAGS=""

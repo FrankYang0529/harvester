@@ -59,6 +59,7 @@ var (
 	MonitoringChartVersion        = ""
 	LoggingChartVersion           = ""
 	KubeovnOperatorChartVersion   = ""
+	FleetChartVersion             = ""
 	originalNetworkConfigs        = make(map[string][]byte)
 	saveOriginalNetworkConfigOnce sync.Once
 )
@@ -338,6 +339,10 @@ func setConfigDefaultValues(config *HarvesterConfig) {
 
 	if config.KubeovnOperatorChartVersion == "" {
 		config.KubeovnOperatorChartVersion = KubeovnOperatorChartVersion
+	}
+
+	if config.FleetChartVersion == "" {
+		config.FleetChartVersion = FleetChartVersion
 	}
 
 	if config.Install.SkipLonghornDefaultDisk {
@@ -803,6 +808,7 @@ func genBootstrapResources(config *HarvesterConfig) (map[string]string, error) {
 	for _, templateName := range []string{
 		"10-harvester.yaml",
 		"11-monitoring-crd.yaml",
+		"13-system-charts.yaml",
 		"14-logging-crd.yaml",
 		"20-harvester-settings.yaml",
 		"21-harvester-cluster-repo.yaml",

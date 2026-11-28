@@ -367,6 +367,7 @@ type HarvesterConfig struct {
 	SystemSettings              map[string]string `json:"systemSettings,omitempty"`
 	LoggingChartVersion         string            `json:"loggingChartVersion,omitempty"`
 	KubeovnOperatorChartVersion string            `json:"kubeovnChartVersion,omitempty"`
+	FleetChartVersion           string            `json:"fleetChartVersion,omitempty"`
 }
 
 func NewHarvesterConfig() *HarvesterConfig {

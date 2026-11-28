@@ -1,0 +1,72 @@
+resources:
+# Every bootstrap ManagedChart lives in fleet-local, and rancherd no longer
+# creates it.
+- apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: fleet-local
+# Harvester deploys fleet and the ManagedChart controller itself, in place of
+# the embedded Rancher. fleet-crd and fleet are the charts that Rancher v2.15.3
+# installs, and each HelmChart is named after Rancher's release, so an upgrade
+# can adopt the existing releases.
+- apiVersion: helm.cattle.io/v1
+  kind: HelmChart
+  metadata:
+    name: fleet-crd
+    namespace: kube-system
+    labels:
+      harvesterhci.io/managed-by: harvester
+  spec:
+    chart: fleet-crd
+    version: {{ .FleetChartVersion }}
+    repo: http://harvester-cluster-repo.cattle-system.svc/charts
+    targetNamespace: cattle-fleet-system
+    createNamespace: true
+    failurePolicy: retry
+    forceConflicts: true
+- apiVersion: helm.cattle.io/v1
+  kind: HelmChart
+  metadata:
+    name: fleet
+    namespace: kube-system
+    labels:
+      harvesterhci.io/managed-by: harvester
+  spec:
+    chart: fleet
+    version: {{ .FleetChartVersion }}
+    repo: http://harvester-cluster-repo.cattle-system.svc/charts
+    targetNamespace: cattle-fleet-system
+    createNamespace: true
+    failurePolicy: retry
+    forceConflicts: true
+    # bootstrap makes fleet create and manage the local cluster fleet-local/local
+    # and its agent, which Rancher did before. The agent stays in Rancher's
+    # namespace for it.
+    valuesContent: |-
+      bootstrap:
+        enabled: true
+        agentNamespace: cattle-fleet-local-system
+      gitops:
+        enabled: false
+      helmops:
+        enabled: false
+{{- if .SystemDefaultRegistry }}
+      global:
+        cattle:
+          systemDefaultRegistry: {{ .SystemDefaultRegistry }}
+{{- end }}
+- apiVersion: helm.cattle.io/v1
+  kind: HelmChart
+  metadata:
+    name: harvester-managedchart-controller
+    namespace: kube-system
+    labels:
+      harvesterhci.io/managed-by: harvester
+  spec:
+    chart: harvester-managedchart-controller
+    version: {{ .HarvesterChartVersion }}
+    repo: http://harvester-cluster-repo.cattle-system.svc/charts
+    targetNamespace: harvester-system
+    createNamespace: true
+    failurePolicy: retry
+    forceConflicts: true

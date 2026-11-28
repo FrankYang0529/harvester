@@ -271,7 +271,7 @@ COPY deploy/ deploy/
 COPY build.yaml build.yaml
 COPY scripts/prepare-harvester-charts scripts/prepare-harvester-charts
 COPY scripts/patch-harvester scripts/patch-harvester
-COPY scripts/version scripts/.version_env scripts/
+COPY scripts/version scripts/.version_env scripts/version-system-charts scripts/
 RUN mkdir -p /run/docker
 ARG MK_DOCKER_CLI_CONFIG
 RUN --mount=type=secret,id=docker_cli_config,target=/run/docker/config.json \
