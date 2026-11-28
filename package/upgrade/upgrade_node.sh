@@ -468,6 +468,84 @@ upgrade_rke2() {
   rm -rf "$installer_dir"
 }
 
+# handover_rke2_node_config moves what CAPR wrote for RKE2 on this node into files that Harvester
+# owns. It runs before upgrade_rke2, so the node's one RKE2 restart applies them:
+#   - 50-rancher.yaml becomes 50-harvester-node.yaml. upgrade-helper convert-rke2-config proves
+#     that RKE2's merged arguments change only in the server URL and CAPR's node labels, and else
+#     fails and keeps the file.
+#   - The proxy of rke2-sa.env moves to /etc/default/rke2-server and rke2-agent (handover_rke2_proxy).
+# A node that CAPR never provisioned has neither file, and nothing changes.
+handover_rke2_node_config() {
+  local vip
+  if [ -f "$HOST_DIR/etc/rancher/rke2/config.yaml.d/50-rancher.yaml" ]; then
+    vip=$(kubectl get configmap vip -n harvester-system -o "jsonpath={.data.ip}")
+    if [ -z "$vip" ]; then
+      echo "[ERROR] ConfigMap harvester-system/vip has no VIP."
+      exit 1
+    fi
+    upgrade-helper convert-rke2-config --config-dir "$HOST_DIR/etc/rancher/rke2/config.yaml.d" --vip "$vip"
+  fi
+  handover_rke2_proxy
+}
+
+# handover_rke2_proxy writes the proxy of rke2-sa.env to /etc/default/rke2-server and rke2-agent,
+# which the units read natively, in the format of the sync-rke2-proxy Plan: HTTP_PROXY and
+# HTTPS_PROXY when set, and NO_PROXY only with one of them. Other lines of those files stay. Then it
+# drops the units' reference to rke2-sa.env, which is read after /etc/default/%N and would override
+# a later proxy change, and the file, which upgrade_rke2 would add back to the unit.
+handover_rke2_proxy() {
+  local env_file=$HOST_DIR$RKE2_SA_ENV_FILE line name http="" https="" no="" lower="" unit file content reload=false
+  if [ -f "$env_file" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      case $line in
+      HTTP_PROXY=*) http=${line#*=} ;;
+      HTTPS_PROXY=*) https=${line#*=} ;;
+      NO_PROXY=*) no=${line#*=} ;;
+      http_proxy=* | https_proxy=* | no_proxy=*) lower+=" ${line%%=*}" ;;
+      # The default data dir, which CAPR passed to the installer.
+      RKE2_DATA_DIR=/var/lib/rancher/rke2 | "") ;;
+      *)
+        echo "[ERROR] $RKE2_SA_ENV_FILE sets ${line%%=*}, which has no place outside it, so it stays."
+        exit 1
+        ;;
+      esac
+    done <"$env_file"
+    # Go programs read the upper-case variable first, so a lower-case one matters only alone.
+    for name in $lower; do
+      if [ -z "$(eval "echo \${${name%_proxy}}")" ] && [ "$name" != no_proxy ]; then
+        echo "[ERROR] $RKE2_SA_ENV_FILE sets only $name, so it stays."
+        exit 1
+      fi
+    done
+    for unit in rke2-server rke2-agent; do
+      file=$HOST_DIR/etc/default/$unit
+      content=$(
+        [ ! -f "$file" ] || grep -vE '^(HTTP_PROXY|HTTPS_PROXY|NO_PROXY)=' "$file" || true
+        [ -z "$http" ] || echo "HTTP_PROXY=$http"
+        [ -z "$https" ] || echo "HTTPS_PROXY=$https"
+        [ -z "$http$https" ] || [ -z "$no" ] || echo "NO_PROXY=$no"
+      )
+      if [ -f "$file" ] || [ -n "$content" ]; then
+        mkdir -p "$(dirname "$file")"
+        (umask 077 && printf '%s\n' "$content" | sed '/^$/d' >"$file.harvester-tmp")
+        mv "$file.harvester-tmp" "$file"
+      fi
+    done
+  fi
+  for unit in rke2-server rke2-agent; do
+    file=$HOST_DIR/etc/systemd/system/$unit.service
+    if [ -f "$file" ] && grep -qxF "EnvironmentFile=-$RKE2_SA_ENV_FILE" "$file"; then
+      grep -vxF "EnvironmentFile=-$RKE2_SA_ENV_FILE" "$file" >"$file.harvester-tmp" || true
+      mv "$file.harvester-tmp" "$file"
+      reload=true
+    fi
+  done
+  rm -f "$env_file"
+  if [ "$reload" = true ]; then
+    chroot "$HOST_DIR" systemctl daemon-reload
+  fi
+}
+
 wait_rke2_upgrade() {
   REPO_RKE2_VERSION_WITHOUT_RC=$(repo_rke2_version_without_rc)
   until [ "$(get_node_rke2_version)" = "$REPO_RKE2_VERSION_WITHOUT_RC" ]
@@ -964,6 +1042,7 @@ command_post_drain() {
   wait_repo
   detect_repo
 
+  handover_rke2_node_config
   download_image_archives_from_repo "agent" "$RKE2_INSTALLER_IMAGES_DIR"
   upgrade_rke2
 
@@ -1016,6 +1095,7 @@ command_single_node_upgrade() {
   # switch ingress
   switch_ingress
   # Upgarde RKE2
+  handover_rke2_node_config
   download_image_archives_from_repo "agent" "$RKE2_INSTALLER_IMAGES_DIR"
   upgrade_rke2
 

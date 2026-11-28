@@ -5,6 +5,7 @@ import (
 
 	"github.com/harvester/harvester/cmd/upgradehelper/cmd"
 	_ "github.com/harvester/harvester/cmd/upgradehelper/cmd/restorevm"
+	_ "github.com/harvester/harvester/cmd/upgradehelper/cmd/rke2config"
 	_ "github.com/harvester/harvester/cmd/upgradehelper/cmd/versionguard"
 	_ "github.com/harvester/harvester/cmd/upgradehelper/cmd/vmlivemigratedetector"
 )

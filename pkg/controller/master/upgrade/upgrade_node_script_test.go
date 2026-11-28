@@ -256,3 +256,167 @@ func (h *rke2Host) setState(t *testing.T, name, content string) {
 	t.Helper()
 	require.NoError(t, os.WriteFile(filepath.Join(h.stateDir, name), []byte(content), 0o644))
 }
+
+const (
+	testHandoverVIP   = "10.0.10.100"
+	testNodeConfigDir = "etc/rancher/rke2/config.yaml.d"
+)
+
+// TestRKE2NodeHandoverScript runs handover_rke2_node_config from upgrade_node.sh, and then
+// upgrade_rke2 as the post-drain Job does, against a fake host root of a node that CAPR
+// provisioned. upgrade-helper is a stub that records its call and renames the file, because the
+// conversion has its own tests in pkg/upgradehelper/rke2config.
+func TestRKE2NodeHandoverScript(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("upgrade_node.sh needs bash")
+	}
+	saEnv := "var/lib/rancher/rke2/system-agent-installer/rke2-sa.env"
+
+	t.Run("a CAPR server with a proxy", func(t *testing.T) {
+		host := newHandoverHost(t, "rke2-server")
+		host.write(t, saEnv, "RKE2_DATA_DIR=/var/lib/rancher/rke2\nHTTP_PROXY=http://proxy:3128\nHTTPS_PROXY=http://proxy:3129\nNO_PROXY=127.0.0.1,localhost,.svc\n")
+		host.write(t, "etc/default/rke2-server", "RKE2_SELINUX=false\nHTTP_PROXY=http://old:3128\n")
+
+		out, err := host.run(t, "handover_rke2_node_config; upgrade_rke2")
+		require.NoError(t, err, out)
+
+		assert.Equal(t, "upgrade-helper convert-rke2-config --config-dir "+host.root+"/"+testNodeConfigDir+" --vip "+testHandoverVIP, strings.TrimSpace(host.state(t, "upgrade-helper")))
+		assert.FileExists(t, filepath.Join(host.root, testNodeConfigDir, "50-harvester-node.yaml"))
+		assert.NoFileExists(t, filepath.Join(host.root, testNodeConfigDir, "50-rancher.yaml"))
+		proxy := "HTTP_PROXY=http://proxy:3128\nHTTPS_PROXY=http://proxy:3129\nNO_PROXY=127.0.0.1,localhost,.svc\n"
+		assert.Equal(t, "RKE2_SELINUX=false\n"+proxy, host.read(t, "etc/default/rke2-server"), "the other lines stay")
+		assert.Equal(t, proxy, host.read(t, "etc/default/rke2-agent"), "a later promotion starts rke2-server with the proxy")
+		assert.NoFileExists(t, filepath.Join(host.root, saEnv))
+		for _, unit := range []string{"rke2-server", "rke2-agent"} {
+			assert.NotContains(t, host.read(t, "etc/systemd/system/"+unit+".service"), testRKE2SAEnvLine, unit)
+		}
+		assert.NotContains(t, host.state(t, "rke2-server.restart-unit"), testRKE2SAEnvLine,
+			"RKE2 restarts once, reading the proxy only from /etc/default")
+		assert.Equal(t, 1, strings.Count(host.state(t, "calls"), "--no-block restart"))
+
+		// A rerun finds the node handed over and changes nothing.
+		require.NoError(t, os.WriteFile(filepath.Join(host.stateDir, "calls"), nil, 0o644))
+		out, err = host.run(t, "handover_rke2_node_config")
+		require.NoError(t, err, out)
+		assert.Empty(t, strings.TrimSpace(host.state(t, "calls")))
+		assert.Equal(t, proxy, host.read(t, "etc/default/rke2-agent"))
+	})
+
+	t.Run("a CAPR agent without a proxy", func(t *testing.T) {
+		host := newHandoverHost(t, "rke2-agent")
+		// The previous release writes the built-in NO_PROXY even without a proxy, and the Plan writes nothing then.
+		host.write(t, saEnv, "RKE2_DATA_DIR=/var/lib/rancher/rke2\nNO_PROXY=127.0.0.1,localhost\n")
+
+		out, err := host.run(t, "handover_rke2_node_config")
+		require.NoError(t, err, out)
+
+		assert.NoFileExists(t, filepath.Join(host.root, "etc/default/rke2-server"))
+		assert.NoFileExists(t, filepath.Join(host.root, "etc/default/rke2-agent"))
+		assert.NoFileExists(t, filepath.Join(host.root, saEnv))
+		assert.NotContains(t, host.read(t, "etc/systemd/system/rke2-agent.service"), testRKE2SAEnvLine)
+		assert.Equal(t, "systemctl daemon-reload", strings.TrimSpace(host.state(t, "calls")))
+	})
+
+	t.Run("an environment that has no place outside rke2-sa.env", func(t *testing.T) {
+		for name, content := range map[string]string{
+			"another data dir":         "RKE2_DATA_DIR=/data/rke2\n",
+			"another variable":         "RKE2_CGROUP_DRIVER=systemd\n",
+			"only a lower-case proxy":  "http_proxy=http://proxy:3128\n",
+			"an unknown proxy setting": "FTP_PROXY=ftp://proxy\n",
+		} {
+			t.Run(name, func(t *testing.T) {
+				host := newHandoverHost(t, "rke2-server")
+				host.write(t, saEnv, content)
+
+				out, err := host.run(t, "handover_rke2_proxy")
+
+				require.Error(t, err, out)
+				assert.Contains(t, out, "so it stays")
+				assert.Equal(t, content, host.read(t, saEnv))
+				assert.Contains(t, host.read(t, "etc/systemd/system/rke2-server.service"), testRKE2SAEnvLine)
+				assert.NoFileExists(t, filepath.Join(host.root, "etc/default/rke2-server"))
+			})
+		}
+	})
+
+	t.Run("a lower-case proxy next to its upper-case one", func(t *testing.T) {
+		host := newHandoverHost(t, "rke2-server")
+		host.write(t, saEnv, "HTTP_PROXY=http://proxy:3128\nhttp_proxy=http://proxy:3128\nno_proxy=localhost\nNO_PROXY=localhost\n")
+
+		out, err := host.run(t, "handover_rke2_proxy")
+		require.NoError(t, err, out)
+
+		assert.Equal(t, "HTTP_PROXY=http://proxy:3128\nNO_PROXY=localhost\n", host.read(t, "etc/default/rke2-server"))
+	})
+
+	t.Run("a node that CAPR never provisioned", func(t *testing.T) {
+		host := newHandoverHost(t, "rke2-server")
+		require.NoError(t, os.Remove(filepath.Join(host.root, testNodeConfigDir, "50-rancher.yaml")))
+		for _, unit := range []string{"rke2-server", "rke2-agent"} {
+			host.write(t, "etc/systemd/system/"+unit+".service", "[Service]\nExecStart=/opt/rke2/bin/rke2\n")
+		}
+
+		out, err := host.run(t, "handover_rke2_node_config")
+		require.NoError(t, err, out)
+
+		assert.NoFileExists(t, filepath.Join(host.stateDir, "upgrade-helper"))
+		assert.Empty(t, strings.TrimSpace(host.state(t, "calls")))
+	})
+
+	t.Run("the conversion refuses", func(t *testing.T) {
+		host := newHandoverHost(t, "rke2-server")
+		host.setState(t, "convert-fails", "")
+
+		out, err := host.run(t, "handover_rke2_node_config")
+
+		require.Error(t, err, out)
+		assert.FileExists(t, filepath.Join(host.root, testNodeConfigDir, "50-rancher.yaml"))
+	})
+}
+
+// newHandoverHost is a host that CAPR provisioned: run.sh's rke2-sa.env line on the active unit,
+// and a 50-rancher.yaml.
+func newHandoverHost(t *testing.T, activeUnit string) *rke2Host {
+	t.Helper()
+	host := newRKE2Host(t, activeUnit)
+	host.write(t, testNodeConfigDir+"/50-rancher.yaml", `{"server": "https://10.0.10.11:9345", "token": "secret"}`)
+	replacer := strings.NewReplacer("@STATE@", host.stateDir, "@VIP@", testHandoverVIP, "@NODE@", testRKE2UpgradeNode)
+	for name, body := range map[string]string{
+		"kubectl": `#!/bin/sh
+case "$*" in
+"get configmap vip -n harvester-system -o jsonpath={.data.ip}") echo @VIP@ ;;
+"get node @NODE@ -o yaml") cat @STATE@/kubelet-version ;;
+*) echo "unexpected kubectl call: $*" >&2; exit 99 ;;
+esac
+`,
+		"upgrade-helper": `#!/bin/sh
+echo "upgrade-helper $*" > @STATE@/upgrade-helper
+[ ! -e @STATE@/convert-fails ] || exit 1
+mv "$3/50-rancher.yaml" "$3/50-harvester-node.yaml"
+`,
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(host.bin, name), []byte(replacer.Replace(body)), 0o755))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(host.stateDir, "calls"), nil, 0o644))
+	return host
+}
+
+// run sources upgrade_node.sh and runs the commands, as a node Job would.
+func (h *rke2Host) run(t *testing.T, commands string) (string, error) {
+	t.Helper()
+	script, err := filepath.Abs(filepath.Join("..", "..", "..", "..", "package", "upgrade", "upgrade_node.sh"))
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bash", "-e", "-c", `source "$0"; `+commands, script)
+	cmd.Env = append(os.Environ(),
+		"HOST_DIR="+h.root,
+		"PATH="+h.bin+":"+os.Getenv("PATH"),
+		"HARVESTER_UPGRADE_NAME=hvst-upgrade-1",
+		"HARVESTER_UPGRADE_NODE_NAME="+testRKE2UpgradeNode,
+		"REPO_RKE2_VERSION="+testRKE2Version,
+	)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, ctx.Err(), "the script timed out: %s", out)
+	return string(out), err
+}
