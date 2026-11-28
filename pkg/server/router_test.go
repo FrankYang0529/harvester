@@ -1,6 +1,8 @@
 package server
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/harvester/harvester/pkg/generated/clientset/versioned/fake"
@@ -10,6 +12,8 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apiserver/pkg/authentication/user"
+	"k8s.io/apiserver/pkg/endpoints/request"
 )
 
 func TestTokenValidation(t *testing.T) {
@@ -112,5 +116,48 @@ func createTokenSecret(token string) *corev1.Secret {
 		Data: map[string][]byte{
 			serverTokenKey: []byte(token),
 		},
+	}
+}
+
+func TestVerifyAuthMiddleware(t *testing.T) {
+	unauthenticated := &user.DefaultInfo{Name: user.AllUnauthenticated, Groups: []string{user.AllUnauthenticated}}
+	admin := &user.DefaultInfo{Name: "user-abcde", Groups: []string{user.AllAuthenticated}}
+
+	tests := []struct {
+		name       string
+		user       user.Info
+		headers    map[string]string
+		wantStatus int
+	}{
+		{name: "no user", wantStatus: http.StatusUnauthorized},
+		{name: "unauthenticated user", user: unauthenticated, wantStatus: http.StatusUnauthorized},
+		{
+			name: "forged impersonation headers without credentials",
+			user: unauthenticated,
+			headers: map[string]string{
+				"Impersonate-User":           "admin",
+				"Impersonate-Extra-Username": "admin",
+			},
+			wantStatus: http.StatusUnauthorized,
+		},
+		{name: "authenticated user", user: admin, wantStatus: http.StatusOK},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/v1/harvester/kubeconfig", nil)
+			for k, v := range tt.headers {
+				req.Header.Set(k, v)
+			}
+			if tt.user != nil {
+				req = req.WithContext(request.WithUser(req.Context(), tt.user))
+			}
+			rec := httptest.NewRecorder()
+			next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+
+			verifyAuthMiddleware(next).ServeHTTP(rec, req)
+
+			assert.Equal(t, tt.wantStatus, rec.Code)
+		})
 	}
 }

@@ -13,6 +13,8 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 
 	"github.com/gorilla/mux"
+	"github.com/rancher/apiserver/pkg/apierror"
+	"github.com/rancher/wrangler/v3/pkg/schemas/validation"
 
 	ctlkubevirtv1 "github.com/harvester/harvester/pkg/generated/controllers/kubevirt.io/v1"
 	harvesterServer "github.com/harvester/harvester/pkg/server/http"
@@ -29,9 +31,8 @@ func (h Handler) Do(ctx *harvesterServer.Ctx) (harvesterServer.ResponseBody, err
 	vars := util.EncodeVars(mux.Vars(req))
 	link := vars["link"]
 
-	extraUserName := req.Header.Get("Impersonate-Extra-Username")
-	if extraUserName == "" {
-		return nil, fmt.Errorf("unauthorized: missing authentication headers")
+	if _, ok := util.AuthenticatedUser(req.Context()); !ok {
+		return nil, apierror.NewAPIError(validation.Unauthorized, "unauthorized")
 	}
 
 	switch link {

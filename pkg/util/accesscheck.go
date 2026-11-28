@@ -3,11 +3,14 @@ package util
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apiserver/pkg/authentication/user"
+	"k8s.io/apiserver/pkg/endpoints/request"
 	authorizationv1client "k8s.io/client-go/kubernetes/typed/authorization/v1"
 )
 
@@ -55,4 +58,15 @@ func CheckObjectAccess(ctx context.Context, check ResourceAccessCheck) (bool, er
 		return false, fmt.Errorf("failed to check access: %w", err)
 	}
 	return review.Status.Allowed, nil
+}
+
+// AuthenticatedUser returns the user that the server's authentication middleware stored in ctx.
+// It reports false when there is none, and for the placeholder user that steve stores for a
+// request without valid credentials, which is in group system:unauthenticated.
+func AuthenticatedUser(ctx context.Context) (user.Info, bool) {
+	u, ok := request.UserFrom(ctx)
+	if !ok || u.GetName() == "" || slices.Contains(u.GetGroups(), user.AllUnauthenticated) {
+		return nil, false
+	}
+	return u, true
 }

@@ -229,10 +229,7 @@ func parseRancherServerURL(endpoint string) (string, string, error) {
 
 func verifyAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// limit access to admin user
-		extraUsername := r.Header.Get("Impersonate-Extra-Username")
-		logrus.Infof("Impersonate-Extra-Username: %s", extraUsername)
-		if extraUsername == "" {
+		if _, ok := util.AuthenticatedUser(r.Context()); !ok {
 			w.WriteHeader(http.StatusUnauthorized)
 			w.Write([]byte("Unauthorized")) // nolint: errcheck
 			return
