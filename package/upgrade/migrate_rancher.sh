@@ -609,6 +609,26 @@ if [ "$(rke2_started)" != "$before" ]; then
 fi
 '
 
+# record_get KEY prints a data key of the migration record, or nothing.
+record_get() {
+  local record
+  record=$(kube_get configmaps "$MIGRATION_NAMESPACE" "$MIGRATION_CONFIGMAP") || exit 1
+  jq -r --arg key "$1" '.data[$key] // ""' <<<"${record:-null}"
+}
+
+# record_set KEY VALUE adds a data key to the migration record.
+record_set() {
+  kubectl patch configmaps "$MIGRATION_CONFIGMAP" -n "$MIGRATION_NAMESPACE" --type merge \
+    -p "$(jq -cn --arg key "$1" --arg value "$2" '{data: {($key): $value}}')" >/dev/null
+}
+
+# migration_stopped_rancher tells whether this upgrade's migration began to stop Rancher. It does so
+# only after every step that Rancher's controllers deliver, so a rerun of the Job skips those
+# steps: they are done, and no controller would act on them again before the charts are adopted.
+migration_stopped_rancher() {
+  [ "$(record_get rancherStoppedBy)" = "$HARVESTER_UPGRADE_NAME" ]
+}
+
 rancher_pods_gone() {
   local pods
   pods=$(kube_list pods cattle-system) || exit 1
@@ -625,6 +645,7 @@ migrate_rancher_stop_rancher() {
   external=$(jq -r '.data.externalRancher' <<<"$record")
   harvester_ingress_exists || migration_fail "the harvester Ingress is missing, so Rancher still serves the UI"
   [ -z "$(kube_get ingresses cattle-system rancher-expose)" ] || migration_fail "rancher-expose still routes the UI to Rancher"
+  migration_stopped_rancher || record_set rancherStoppedBy "$HARVESTER_UPGRADE_NAME"
 
   # Stop Rancher, then delete its APIService at once: an APIService without a backend blocks every
   # namespace deletion, and Rancher creates it again while it runs.

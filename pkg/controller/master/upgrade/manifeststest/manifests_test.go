@@ -297,6 +297,8 @@ func rancherCluster(t *testing.T) *fixture {
 	f.add(helmReleases, "helm/v3", "Release", "cattle-system", "rancher-webhook", object{"values": object{}})
 	f.add(tlsStores, "traefik.io/v1alpha1", "TLSStore", "cattle-system", "default", object{
 		"spec": object{"defaultCertificate": object{"secretName": "tls-rancher-internal"}}})
+	f.add("clusterrepos.catalog.cattle.io", "catalog.cattle.io/v1", "ClusterRepo", "", "harvester-charts", object{
+		"spec": object{"url": "http://harvester-cluster-repo.cattle-system/charts"}, "status": object{"downloadTime": "2026-11-27T10:00:00Z"}})
 	return f
 }
 
@@ -310,6 +312,9 @@ func harvesterCluster(t *testing.T) *fixture {
 	f.add("ingresses", "networking.k8s.io/v1", "Ingress", "harvester-system", "harvester", object{})
 	f.add(tlsStores, "traefik.io/v1alpha1", "TLSStore", "cattle-system", "default", object{
 		"spec": object{"defaultCertificate": object{"secretName": "tls-harvester-ingress"}}})
+	// A cluster of this release runs Harvester's ManagedChart controller.
+	f.add("deployments", "apps/v1", "Deployment", "harvester-system", "harvester-managedchart-controller", object{
+		"status": object{"availableReplicas": float64(1)}})
 	return f
 }
 
@@ -690,7 +695,7 @@ wait_repo() { :; }
 detect_repo() { ` + repoValues + ` }
 detect_upgrade() { :; }
 step() { printf '{"tool":"step","name":"%s"}\n' "$1" >>"$FAKE_CLUSTER_STATE/mutations.log"; }
-for s in pre_upgrade_manifest disable_kubevirt_workload_live_migration upgrade_harvester_cluster_repo \
+for s in pre_upgrade_manifest disable_kubevirt_workload_live_migration \
   apply_extra_nonversion_manifests wait_longhorn_upgrade apply_extra_manifests upgrade_addons wait_for_fleet_bundles; do
   eval "$s() { step $s; }"
 done
@@ -816,6 +821,15 @@ func (f *fixture) essentials(t *testing.T) object {
 			delete(mapAt(obj, "spec"), "timeoutSeconds")
 			delete(obj, "status")
 		}
+		// Each refresh forces a download a second after the last one, and each rerun of a
+		// ManagedChart step redeploys the chart, which moves its BundleDeployment.
+		if strings.Contains(path, "clusterrepos.catalog.cattle.io") {
+			delete(mapAt(obj, "spec"), "forceUpdate")
+			delete(obj, "status")
+		}
+		if strings.Contains(path, "bundledeployments.fleet.cattle.io") {
+			delete(mapAt(obj, "spec"), "deploymentID")
+		}
 		rel, _ := filepath.Rel(root, path)
 		all[rel] = obj
 		return nil
@@ -852,6 +866,43 @@ func TestMainConvergesAfterACrashAtAnyChange(t *testing.T) {
 		f.mustRun(t, mainSteps+"main")
 		assert.Equal(t, want, f.essentials(t), "after a crash at change %d", n)
 	}
+}
+
+// A rerun of the Job after the migration stopped Rancher skips what only Rancher's controllers
+// deliver, which the first run did, and never brings Rancher back.
+func TestMainRerunsAfterRancherStopped(t *testing.T) {
+	clean := rancherCluster(t)
+	clean.mustRun(t, mainSteps+"main")
+	stop := index(clean.changes(t), func(c mutation) bool { return c.Verb == "scale" && c.Name == "rancher" })
+	require.GreaterOrEqual(t, stop, 0)
+
+	f := rancherCluster(t)
+	// The Job fails at its first change after the scale-down, so Rancher is stopped.
+	n := 0
+	for _, c := range clean.changes(t)[:stop+2] {
+		if c.Tool != "step" {
+			n++
+		}
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(f.dir, "fail-at"), []byte(strconv.Itoa(n)), 0o644))
+	_, err := f.script(t, mainSteps+"main")
+	require.Error(t, err)
+	require.NoError(t, os.Remove(filepath.Join(f.dir, "fail-at")))
+	assert.False(t, f.rancherRuns())
+	before := len(f.changes(t))
+
+	out := f.mustRun(t, mainSteps+"main")
+
+	assert.Contains(t, out, "Skip upgrade_harvester: it ran before the migration stopped Rancher")
+	for _, c := range f.changesSince(t, before) {
+		assert.NotEqual(t, managedCharts, c.Resource, "no ManagedChart changes while no controller runs")
+		assert.NotEqual(t, "clusterrepos.catalog.cattle.io", c.Resource, "only Rancher would download the ClusterRepo")
+		if c.Verb == "scale" && c.Name == "rancher" {
+			assert.Equal(t, "0", string(c.Body), "Rancher is never scaled up again")
+		}
+	}
+	assert.Equal(t, float64(0), mapAt(f.object(t, "deployments", "cattle-system", "rancher"), "spec")["replicas"])
+	assert.Equal(t, clean.essentials(t), f.essentials(t))
 }
 
 // beforeCutOver brings a Rancher cluster to the state that the migration leaves before the UI cut-over: the

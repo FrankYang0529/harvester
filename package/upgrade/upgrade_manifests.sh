@@ -399,8 +399,10 @@ EOF
     sleep 5
   done
 
-  # Only the embedded Rancher reads the ClusterRepo. Without it, the type is gone.
-  if [ -n "$(kubectl get clusterrepos.catalog.cattle.io harvester-charts --ignore-not-found -o name 2>/dev/null)" ]; then
+  # Only the embedded Rancher reads the ClusterRepo, and only while it runs. Without it, the type
+  # is gone.
+  if [ -n "$(kubectl get clusterrepos.catalog.cattle.io harvester-charts --ignore-not-found -o name 2>/dev/null)" ] &&
+    ! migration_stopped_rancher; then
     force_refresh_clusterrepo harvester-charts
   fi
 }
@@ -956,6 +958,17 @@ EOF
   # definition when missing, if the resource already exists, we assume its content is up to date and require no further changes.
 }
 
+# rancher_controller_step STEP runs a step that only a ManagedChart controller delivers, unless the
+# migration stopped Rancher in an earlier run of this Job, after the step was done. No ManagedChart
+# controller runs again before the migration installs Harvester's.
+rancher_controller_step() {
+  if migration_stopped_rancher; then
+    echo "Skip $1: it ran before the migration stopped Rancher"
+    return 0
+  fi
+  "$@"
+}
+
 main() {
   wait_repo
   detect_repo
@@ -965,17 +978,17 @@ main() {
   migrate_rancher_freeze_capi
   pre_upgrade_manifest
   preserve_overcommit_config
-  pause_all_charts
-  disable_kubevirt_workload_live_migration
+  rancher_controller_step pause_all_charts
+  rancher_controller_step disable_kubevirt_workload_live_migration
   migrate_longhorn_v1beta1_crds
   upgrade_harvester_cluster_repo
   ensure_ingress_class_name
   apply_extra_nonversion_manifests
-  upgrade_harvester
+  rancher_controller_step upgrade_harvester
   wait_longhorn_upgrade
   reuse_vlan_cn
-  upgrade_monitoring
-  upgrade_logging_event_audit
+  rancher_controller_step upgrade_monitoring
+  rancher_controller_step upgrade_logging_event_audit
   apply_extra_manifests
   upgrade_addons
   upgrade_harvester_csi_rbac

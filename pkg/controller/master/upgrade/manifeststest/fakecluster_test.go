@@ -20,7 +20,10 @@ import (
 // each object as a JSON file under the state directory, logs every change, and plays the
 // controllers that the scripts wait for:
 //   - SUC records a Plan's hash and labels each node that the Plan selects;
-//   - fleet reports a ManagedChart as deployed and renders the Ingress of the harvester chart;
+//   - while a ManagedChart controller runs (Rancher's in the app=rancher pods, or Harvester's),
+//     fleet reports a ManagedChart as deployed, moves its mcc-* Bundle, and renders the Ingress of
+//     the harvester chart;
+//   - while Rancher runs, its catalog controller downloads a ClusterRepo that is forced to;
 //   - Harvester's setting controller points the TLSStore at its certificate;
 //   - a Deployment scaled to 0 loses its pods, unless Rancher's scale-available controller, which
 //     runs while app=rancher pods do, scales it back to its management.cattle.io/scale-available
@@ -635,6 +638,13 @@ func (c *fakeCluster) kubectlScale(k *kubectlArgs, resource string, names []stri
 	return fmt.Sprintf("deployment.apps/%s scaled\n", names[0]), nil
 }
 
+// managedChartControllerRuns tells whether Rancher's or Harvester's ManagedChart controller runs.
+func (c *fakeCluster) managedChartControllerRuns() bool {
+	controller, _ := c.get("deployments", "harvester-system", "harvester-managedchart-controller")
+	available, _ := mapAt(controller, "status")["availableReplicas"].(float64)
+	return c.rancherRuns() || available > 0
+}
+
 // rancherRuns tells whether a Rancher pod runs, and with it Rancher's controllers.
 func (c *fakeCluster) rancherRuns() bool {
 	for _, pod := range c.list("pods", "cattle-system") {
@@ -675,14 +685,38 @@ func (c *fakeCluster) store(resource string, before, after object) {
 		c.suc(after)
 	case "settings.harvesterhci.io":
 		c.settingController(before, after)
+	case "clusterrepos.catalog.cattle.io":
+		if c.rancherRuns() {
+			mapAt(after, "status")["downloadTime"] = mapAt(after, "spec")["forceUpdate"]
+			c.put(resource, after)
+		}
 	}
 }
 
 // fleet deploys a ManagedChart at once. The harvester chart of the target version has the
 // Ingress that its ingress.enabled value turns on, which is true by default.
 func (c *fakeCluster) fleet(chart object) {
+	if !c.managedChartControllerRuns() {
+		return
+	}
 	meta := mapAt(chart, "metadata")
 	status := mapAt(chart, "status")
+	if status["observedGeneration"] != meta["generation"] {
+		// The controller renders a new Bundle, and fleet deploys it.
+		name := "mcc-" + str(meta["name"])
+		if bundle, ok := c.get("bundles.fleet.cattle.io", "fleet-local", name); ok {
+			bm := mapAt(bundle, "metadata")
+			gen, _ := bm["generation"].(float64)
+			bm["generation"] = gen + 1
+			c.put("bundles.fleet.cattle.io", bundle)
+			for _, bd := range c.list("bundledeployments.fleet.cattle.io", "") {
+				if mapAt(mapAt(bd, "metadata"), "labels")["fleet.cattle.io/bundle-name"] == name {
+					mapAt(bd, "spec")["deploymentID"] = fmt.Sprintf("s-%s:%v", name, gen+1)
+					c.put("bundledeployments.fleet.cattle.io", bd)
+				}
+			}
+		}
+	}
 	status["observedGeneration"] = meta["generation"]
 	status["summary"] = object{"ready": float64(1)}
 	status["unavailable"] = float64(0)
