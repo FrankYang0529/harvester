@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/harvester/harvester/pkg/generated/clientset/versioned/fake"
-	"github.com/harvester/harvester/pkg/util"
 	"github.com/harvester/harvester/pkg/util/fakeclients"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -41,6 +40,21 @@ func TestTokenValidation(t *testing.T) {
 			expectValErr:  true,
 		},
 		{
+			name: "Rancher's local-rke-state is not read",
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "local-rke-state",
+					Namespace: "fleet-local",
+				},
+				Data: map[string][]byte{
+					"serverToken": []byte(testToken),
+				},
+			},
+			providedToken: testToken,
+			expectLoadErr: true,
+			expectValErr:  false,
+		},
+		{
 			name:          "Secret not found",
 			secret:        nil,
 			providedToken: testToken,
@@ -51,8 +65,8 @@ func TestTokenValidation(t *testing.T) {
 			name: "Secret missing token key",
 			secret: &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      localRKEStateSecretName,
-					Namespace: util.FleetLocalNamespaceName,
+					Name:      "harvester-cluster-token",
+					Namespace: "harvester-system",
 				},
 				Data: map[string][]byte{
 					"wrongKey": []byte("some-value"),
@@ -66,11 +80,11 @@ func TestTokenValidation(t *testing.T) {
 			name: "Secret with empty token",
 			secret: &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      localRKEStateSecretName,
-					Namespace: util.FleetLocalNamespaceName,
+					Name:      "harvester-cluster-token",
+					Namespace: "harvester-system",
 				},
 				Data: map[string][]byte{
-					serverTokenKey: []byte(""),
+					"token": []byte(""),
 				},
 			},
 			providedToken: testToken,
@@ -110,11 +124,11 @@ func TestTokenValidation(t *testing.T) {
 func createTokenSecret(token string) *corev1.Secret {
 	return &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      localRKEStateSecretName,
-			Namespace: util.FleetLocalNamespaceName,
+			Name:      "harvester-cluster-token",
+			Namespace: "harvester-system",
 		},
 		Data: map[string][]byte{
-			serverTokenKey: []byte(token),
+			"token": []byte(token),
 		},
 	}
 }

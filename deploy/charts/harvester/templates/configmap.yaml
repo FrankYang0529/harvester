@@ -20,77 +20,96 @@ metadata:
 data:
   promote.sh: |-
     LONGHORN_NAMESPACE={{ .Values.longhorn.namespaceOverride | quote }}
-    {{`KUBECTL="/host/$(readlink /host/var/lib/rancher/rke2/bin)/kubectl"
-    YQ="/host/usr/bin/yq"
-    ROLE_LABELS="rke.cattle.io/control-plane-role=true rke.cattle.io/etcd-role=true"
-    ETCD_ONLY=false
-    if [[ -n "$1" && $1 == "rke.cattle.io/etcd-role=true" ]]; then
-      ETCD_ONLY=true
-      ROLE_LABELS=$1
-    fi
+    CLUSTER_POD_CIDR={{ .Values.promote.clusterPodCIDR | quote }}
+    CLUSTER_SERVICE_CIDR={{ .Values.promote.clusterServiceCIDR | quote }}
+    CLUSTER_DNS={{ .Values.promote.clusterDNS | quote }}
+    {{`
+    # Promotes this node to an RKE2 server, or to an etcd-only witness when the first
+    # argument is "witness". Every step starts from the node's current state, so a run
+    # on a promoted node rewrites no file and restarts nothing.
+    HOST_DIR=${HOST_DIR:-/host}
+    NODE=$HARVESTER_PROMOTE_NODE_NAME
+    KUBECTL="$HOST_DIR/$(readlink "$HOST_DIR/var/lib/rancher/rke2/bin")/kubectl"
+    YQ="$HOST_DIR/usr/bin/yq"
+    CONFIG_DIR="$HOST_DIR/etc/rancher/rke2/config.yaml.d"
 
-    case $ROLE_LABELS in
-      "rke.cattle.io/control-plane-role=true rke.cattle.io/etcd-role=true" | "rke.cattle.io/etcd-role=true")
-    ;;
+    case "$1" in
+      "")
+        ETCD_ONLY=false
+        ROLE_JSONPATH='{.metadata.labels.node-role\.kubernetes\.io/control-plane}'
+        ;;
+      witness)
+        ETCD_ONLY=true
+        ROLE_JSONPATH='{.metadata.labels.node-role\.kubernetes\.io/etcd}'
+        ;;
       *)
-      echo "ROLE $ROLE_LABELS is not supported."
-      exit 1
-    ;;
+        echo "Role $1 is not supported."
+        exit 1
+        ;;
     esac
 
-    get_machine_from_node() {
-      $KUBECTL get node $HARVESTER_PROMOTE_NODE_NAME -o jsonpath='{.metadata.annotations.cluster\.x-k8s\.io/machine}'
+    host_systemctl() {
+      chroot "$HOST_DIR" systemctl "$@"
     }
 
-    # Wait for rancher-webhook ready. It's default to one replica.
-    # Otherwise lebeling capi resources later might fail.
-    $KUBECTL rollout status --watch=true deployment rancher-webhook -n cattle-system
-    # https://github.com/rancher/webhook/blob/436e359b136b633cb1a6fa7cdedbed4d74821bdb/pkg/server/server.go#L114
-    sleep 20
+    # Replaces file $1 with stdin only when the content differs. The temp file sits in
+    # the same directory, so the rename is atomic, and RKE2 skips it because it reads
+    # only *.yaml and *.yml.
+    write_file() {
+      (umask 077 && cat > "$1.tmp")
+      if [ -f "$1" ] && [ "$(sha256sum < "$1.tmp")" = "$(sha256sum < "$1")" ]; then
+        rm -f "$1.tmp"
+      else
+        mv -f "$1.tmp" "$1"
+      fi
+    }
 
-    CUSTOM_MACHINE=$(get_machine_from_node)
-    until [ -n "$CUSTOM_MACHINE" ]
-    do
-      echo Waiting for custom machine label of $HARVESTER_PROMOTE_NODE_NAME ...
-      sleep 2
-      CUSTOM_MACHINE=$(get_machine_from_node)
-    done
+    # etcd adds a member only while a quorum of the new member count is healthy.
+    ETCD_NODES=$($KUBECTL get nodes -l node-role.kubernetes.io/etcd=true \
+      -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}')
+    NOT_READY=$(echo "$ETCD_NODES" | grep -v ' True$' || true)
+    if [ -n "$NOT_READY" ]; then
+      echo "Not every etcd node is Ready:"
+      echo "$NOT_READY"
+      exit 1
+    fi
 
-    until $KUBECTL get machines.cluster.x-k8s.io $CUSTOM_MACHINE -n fleet-local &> /dev/null
-    do
-      echo Waiting for custom machine $CUSTOM_MACHINE...
-      sleep 2
-    done
+    VIP=$($KUBECTL get configmap vip -n harvester-system -o jsonpath='{.data.ip}')
+    TOKEN_B64=$($KUBECTL get secret harvester-cluster-token -n harvester-system -o jsonpath='{.data.token}')
+    TOKEN=$(echo "$TOKEN_B64" | base64 -d)
+    if [ -z "$VIP" ] || [ -z "$TOKEN" ]; then
+      echo "The VIP or the cluster token is empty."
+      exit 1
+    fi
+    QUOTED_TOKEN="'$(printf '%s' "$TOKEN" | sed "s/'/''/g")'"
 
-    PLAN_SECRET="${CUSTOM_MACHINE}-machine-plan"
-    until $KUBECTL get secret $PLAN_SECRET -n fleet-local &> /dev/null
-    do
-      echo Waiting for machine plan of $CUSTOM_MACHINE...
-      sleep 2
-    done
-
-    until $KUBECTL get rkebootstraps.rke.cattle.io "${CUSTOM_MACHINE}" -n fleet-local &> /dev/null
-    do
-      echo Waiting for bootstrap object of $CUSTOM_MACHINE...
-      sleep 2
-    done
-    `}}
-
-    VIP=$($KUBECTL get configmap vip -n harvester-system -o=jsonpath='{.data.ip}')
-    cat > /host/etc/rancher/rke2/config.yaml.d/90-harvester-server.yaml <<EOF
+    # 90 sorts after 50-rancher.yaml, which CAPR left on nodes it provisioned, so this
+    # file's server and token win there too. The disable flags must be in place before
+    # rke2-server first starts, or the witness starts a full control plane.
+    {
+      cat <<EOF
+    server: https://$VIP:9345
+    token: $QUOTED_TOKEN
     cni: multus,canal
-    cluster-cidr: {{ .Values.promote.clusterPodCIDR }}
-    service-cidr: {{ .Values.promote.clusterServiceCIDR }}
-    cluster-dns: {{ .Values.promote.clusterDNS }}
+    cluster-cidr: $CLUSTER_POD_CIDR
+    service-cidr: $CLUSTER_SERVICE_CIDR
+    cluster-dns: $CLUSTER_DNS
     tls-san:
       - $VIP
     audit-policy-file: /etc/rancher/rke2/config.yaml.d/92-harvester-kube-audit-policy.yaml
     EOF
+      if [ "$ETCD_ONLY" = true ]; then
+        cat <<EOF
+    disable-apiserver: true
+    disable-controller-manager: true
+    disable-scheduler: true
+    EOF
+      fi
+    } | write_file "$CONFIG_DIR/90-harvester-server.yaml"
 
-    {{`
     # Disable snapshot-controller related charts because we manage them in Harvester.
     # RKE2 enables these charts by default after v1.25.7 (https://github.com/rancher/rke2/releases/tag/v1.25.7%2Brke2r1)
-    cat > /host/etc/rancher/rke2/config.yaml.d/40-disable-charts.yaml <<EOF
+    write_file "$CONFIG_DIR/40-disable-charts.yaml" <<EOF
     disable:
     - rke2-snapshot-controller
     - rke2-snapshot-controller-crd
@@ -98,55 +117,33 @@ data:
     EOF
 
     # make sure we should not have any related label/taint on the node
-    if [[ $ETCD_ONLY == false ]]; then
-      found=$($KUBECTL get node $HOSTNAME -o yaml | $YQ '.spec.taints[] | select (.effect == "NoSchedule" and .key == "node-role.kubernetes.io/etcd=true") | .effect')
-      if [[ -n $found ]]
-      then
-        $KUBECTL taint nodes $HOSTNAME node-role.kubernetes.io/etcd=true:NoExecute-
+    if [ "$ETCD_ONLY" = false ]; then
+      found=$($KUBECTL get node "$NODE" -o yaml | $YQ '.spec.taints[] | select (.effect == "NoSchedule" and .key == "node-role.kubernetes.io/etcd=true") | .effect')
+      if [ -n "$found" ]; then
+        $KUBECTL taint nodes "$NODE" node-role.kubernetes.io/etcd=true:NoExecute-
       fi
-      $KUBECTL label --overwrite nodes $HOSTNAME node-role.harvesterhci.io/witness-
+      $KUBECTL label --overwrite nodes "$NODE" node-role.harvesterhci.io/witness-
     fi
 
-    # For how to promote nodes, see: https://github.com/rancher/rancher/issues/36480#issuecomment-1039253499
-    $KUBECTL label --overwrite -n fleet-local machines.cluster.x-k8s.io $CUSTOM_MACHINE $ROLE_LABELS
-    $KUBECTL label --overwrite -n fleet-local machines.cluster.x-k8s.io $CUSTOM_MACHINE cluster.x-k8s.io/control-plane=true
-    $KUBECTL label --overwrite -n fleet-local secret $PLAN_SECRET $ROLE_LABELS
-    $KUBECTL label --overwrite -n fleet-local rkebootstraps.rke.cattle.io $CUSTOM_MACHINE $ROLE_LABELS
+    if host_systemctl is-enabled --quiet rke2-agent || host_systemctl is-active --quiet rke2-agent; then
+      host_systemctl disable --now rke2-agent
+    fi
+    if ! host_systemctl is-enabled --quiet rke2-server || ! host_systemctl is-active --quiet rke2-server; then
+      host_systemctl enable --now rke2-server
+    fi
 
-    kickout_longhorn_node()
-    {
-      target=$1
-      found=$($KUBECTL get nodes.longhorn.io -n $LONGHORN_NAMESPACE |grep -q $target && echo true || echo false)
-      if [[ $found == true ]]; then
-        echo "Found longhorn node $target, kicking it out..."
-        $KUBECTL delete nodes.longhorn.io $target -n $LONGHORN_NAMESPACE
-      fi
-    }
-
-    while true
-    do
-      if [[ $ETCD_ONLY == true ]]; then
-        ETCD_STATE=$($KUBECTL get node $HOSTNAME -o go-template=$'{{index .metadata.labels "node-role.kubernetes.io/etcd"}}\n' || true)
-
-        if [ "$ETCD_STATE" = "true" ]; then
-          $KUBECTL taint nodes $HOSTNAME node-role.kubernetes.io/etcd=true:NoExecute --overwrite
-          $KUBECTL patch managedchart harvester -n fleet-local --type=json -p='[{"op":"replace", "path":"/spec/values/replicas", "value": 2}]'
-          $KUBECTL patch managedchart harvester -n fleet-local --type=json -p='[{"op":"replace", "path":"/spec/values/webhook/replicas", "value": 2}]'
-          $KUBECTL annotate --overwrite deployment rancher -n cattle-system management.cattle.io/scale-available="2"
-          kickout_longhorn_node $HOSTNAME
-          break
-        fi
-
-      else
-        CONTROL_PLANE=$($KUBECTL get node $HOSTNAME -o go-template=$'{{index .metadata.labels "node-role.kubernetes.io/control-plane"}}\n' || true)
-
-        if [ "$CONTROL_PLANE" = "true" ]; then
-          break
-        fi
-      fi
+    until [ "$($KUBECTL get node "$NODE" -o jsonpath="$ROLE_JSONPATH" || true)" = "true" ]; do
       echo Waiting for promotion...
       sleep 2
     done
+
+    if [ "$ETCD_ONLY" = true ]; then
+      $KUBECTL taint nodes "$NODE" node-role.kubernetes.io/etcd=true:NoExecute --overwrite
+      if [ -n "$($KUBECTL get nodes.longhorn.io "$NODE" -n "$LONGHORN_NAMESPACE" --ignore-not-found -o name)" ]; then
+        echo "Found longhorn node $NODE, kicking it out..."
+        $KUBECTL delete nodes.longhorn.io "$NODE" -n "$LONGHORN_NAMESPACE"
+      fi
+    fi
     `}}
   cpu-manager.sh: |-
     function cleanup_cpu_manager_state() {

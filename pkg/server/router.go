@@ -32,9 +32,7 @@ import (
 )
 
 const (
-	localRKEStateSecretName = "local-rke-state"
-	serverTokenKey          = "serverToken"
-	defaultAdminUsername    = "admin"
+	defaultAdminUsername = "admin"
 )
 
 type Router struct {
@@ -97,7 +95,7 @@ func (r *Router) Routes(h router.Handlers) http.Handler {
 
 	readyzHandlerv1 := harvesterServer.NewHandler(readyz.NewReadyzHandler(
 		r.scaled.CoreFactory.Core().V1().Pod().Cache(),
-		r.scaled.Management.RKEFactory.Rke().V1().RKEControlPlane().Cache()))
+		r.scaled.CoreFactory.Core().V1().Node().Cache()))
 	m.Path("/v1/harvester/readyz").Methods("GET").Handler(authMiddleware(r.scaled.CoreFactory.Core().V1().Secret().Cache(), readyzHandlerv1))
 
 	// --- END of preposition routes ---
@@ -189,14 +187,14 @@ func validateToken(actualToken, providedToken string) error {
 }
 
 func getTokenFromSecret(secretCache ctlcorev1.SecretCache) (string, error) {
-	secret, err := secretCache.Get(util.FleetLocalNamespaceName, localRKEStateSecretName)
+	secret, err := secretCache.Get(util.HarvesterSystemNamespaceName, util.ClusterTokenSecretName)
 	if err != nil {
-		return "", fmt.Errorf("failed to get secret %s/%s: %s", util.FleetLocalNamespaceName, localRKEStateSecretName, err.Error())
+		return "", fmt.Errorf("failed to get secret %s/%s: %s", util.HarvesterSystemNamespaceName, util.ClusterTokenSecretName, err.Error())
 	}
 
-	tokenBytes, ok := secret.Data[serverTokenKey]
+	tokenBytes, ok := secret.Data[util.ClusterTokenSecretKey]
 	if !ok {
-		return "", fmt.Errorf("token key %s not found in secret", serverTokenKey)
+		return "", fmt.Errorf("token key %s not found in secret", util.ClusterTokenSecretKey)
 	}
 
 	if len(tokenBytes) == 0 {

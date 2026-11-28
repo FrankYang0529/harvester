@@ -133,6 +133,12 @@ const (
 	HarvesterPromoteNodeLabelKey        = prefix + "/promote-node"
 	HarvesterPromoteStatusAnnotationKey = prefix + "/promote-status"
 
+	// ClusterTokenSecretName holds the RKE2 cluster token, as the user typed it, in key
+	// ClusterTokenSecretKey. rancherd writes it at cluster-init and the upgrade copies it
+	// on existing clusters.
+	ClusterTokenSecretName = "harvester-cluster-token"
+	ClusterTokenSecretKey  = "token"
+
 	ContainerdRegistrySecretName = "harvester-containerd-registry"
 	ContainerdRegistryFileName   = "registries.yaml"
 
@@ -241,8 +247,6 @@ const (
 	RancherInternalServerURLSetting          = "internal-server-url"
 	APIServerURLKey                          = "apiServerURL"
 	APIServerCAKey                           = "apiServerCA"
-
-	RKEControlPlaneRoleLabel = "rke.cattle.io/control-plane-role"
 
 	LabelMaintainModeStrategy              = prefix + "/maintain-mode-strategy"
 	AnnotationMaintainModeStrategyNodeName = prefix + "/maintain-mode-strategy-node-name"

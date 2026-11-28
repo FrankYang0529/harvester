@@ -51,6 +51,8 @@ const (
 
 	promoteScriptsMountPath = "/harvester-helpers"
 	promoteScript           = "/harvester-helpers/promote.sh"
+	// promoteWitnessArg tells promote.sh to make the node an etcd-only server.
+	promoteWitnessArg       = "witness"
 	helperConfigMapName     = "harvester-helpers"
 	releaseAppHarvesterName = "harvester"
 )
@@ -448,10 +450,9 @@ func (h *PromoteHandler) deleteJob(job *batchv1.Job, deletionPropagation metav1.
 
 func buildPromoteJob(namespace string, node *corev1.Node, promoteImage string) *batchv1.Job {
 	nodeName := node.Name
-	nodeRoleEtcd := node.Labels[HarvesterWitnessNodeLabelKey]
 	promoteParameter := ""
-	if nodeRoleEtcd == "true" {
-		promoteParameter = "rke.cattle.io/etcd-role=true"
+	if node.Labels[HarvesterWitnessNodeLabelKey] == "true" {
+		promoteParameter = promoteWitnessArg
 	}
 	hostPathDirectory := corev1.HostPathDirectory
 	job := &batchv1.Job{
