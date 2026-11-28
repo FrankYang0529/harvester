@@ -137,7 +137,8 @@ const (
 	ContainerdRegistryFileName   = "registries.yaml"
 
 	BackupTargetSecretName                = "harvester-backup-target-secret"
-	InternalTLSSecretName                 = "tls-rancher-internal"
+	IngressTLSSecretName                  = "tls-harvester-ingress"
+	IngressCASecretName                   = "tls-harvester-ingress-ca"
 	Rke2IngressNginxAppName               = "rke2-ingress-nginx"
 	Rke2TraefikAppName                    = "rke2-traefik"
 	RancherExposeIngressName              = "rancher-expose"

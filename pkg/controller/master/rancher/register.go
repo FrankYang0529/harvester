@@ -40,7 +40,6 @@ const (
 	ingressExposeServiceName = "ingress-expose"
 	traefikServiceName       = "rke2-traefik"
 	systemNamespacesSetting  = "system-namespaces"
-	tlsCNPrefix              = "listener.cattle.io/cn-"
 
 	keyKubevipRequestIP             = "kube-vip.io/requestedIP"
 	keyKubevipHwaddr                = "kube-vip.io/hwaddr"
@@ -65,7 +64,6 @@ type Handler struct {
 	ingresses                networkingv1.IngressClient
 	Services                 ctlcorev1.ServiceClient
 	Configmaps               ctlcorev1.ConfigMapClient
-	Secrets                  ctlcorev1.SecretClient
 	SecretCache              ctlcorev1.SecretCache
 	nodeController           ctlcorev1.NodeController
 	podCache                 ctlcorev1.PodCache
@@ -121,7 +119,6 @@ func Register(ctx context.Context, management *config.Management, options config
 			ingresses:                ingresses,
 			Services:                 services,
 			Configmaps:               configmaps,
-			Secrets:                  secrets,
 			SecretCache:              secrets.Cache(),
 			nodeController:           nodes,
 			podCache:                 pods.Cache(),
@@ -140,7 +137,6 @@ func Register(ctx context.Context, management *config.Management, options config
 
 		nodes.OnChange(ctx, controllerRancherName, h.PodResourcesOnChanged)
 		rancherSettings.OnChange(ctx, controllerRancherName, h.RancherSettingOnChange)
-		secrets.OnChange(ctx, controllerRancherName, h.TLSSecretOnChange)
 		deployments.OnChange(ctx, controllerCAPIDeployment, h.PatchCAPIDeployment)
 		rancherTokens.OnChange(ctx, controllerRancherName, h.RancherTokenOnChange)
 		namespaces.OnRemove(ctx, controllerNamespaceName, h.onNamespaceRemoved)

@@ -10,6 +10,7 @@ import (
 	"github.com/harvester/harvester/pkg/controller/master/addon"
 	"github.com/harvester/harvester/pkg/controller/master/backup"
 	"github.com/harvester/harvester/pkg/controller/master/image"
+	"github.com/harvester/harvester/pkg/controller/master/ingresscert"
 	"github.com/harvester/harvester/pkg/controller/master/keypair"
 	"github.com/harvester/harvester/pkg/controller/master/kubevirt"
 	"github.com/harvester/harvester/pkg/controller/master/machine"
@@ -45,6 +46,7 @@ var registerFuncs = []registerFunc{
 	backup.RegisterBackupTarget,
 	backup.RegisterRestore,
 	image.Register,
+	ingresscert.Register,
 	keypair.Register,
 	kubevirt.Register,
 	machine.ControlPlaneRegister,

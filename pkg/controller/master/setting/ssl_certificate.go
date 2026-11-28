@@ -11,9 +11,8 @@ import (
 )
 
 const (
-	rancherDeploymentName = "rancher"
-	tlsIngressSecretName  = "tls-ingress"
-	defaultTLSStoreName   = "default"
+	tlsIngressSecretName = "tls-ingress"
+	defaultTLSStoreName  = "default"
 )
 
 func (h *Handler) syncSSLCertificate(setting *harvesterv1.Setting) error {
@@ -32,22 +31,16 @@ func (h *Handler) syncSSLCertificate(setting *harvesterv1.Setting) error {
 	return h.updateCertificates(sslCertificate)
 }
 
+// resetCertificates makes traefik present the certificate that Harvester issues for the VIP.
 func (h *Handler) resetCertificates() error {
-	if err := h.updateTraefikTLSStore(util.InternalTLSSecretName); err != nil {
-		return err
-	}
-	return h.redeploySSLCertificateWorkload()
+	return h.updateTraefikTLSStore(util.IngressTLSSecretName)
 }
 
 func (h *Handler) updateCertificates(sslCertificate *settings.SSLCertificate) error {
 	if err := h.updateTLSSecret(sslCertificate.PublicCertificate, sslCertificate.PrivateKey); err != nil {
 		return err
 	}
-
-	if err := h.updateTraefikTLSStore(tlsIngressSecretName); err != nil {
-		return err
-	}
-	return h.redeploySSLCertificateWorkload()
+	return h.updateTraefikTLSStore(tlsIngressSecretName)
 }
 
 func (h *Handler) updateTLSSecret(publicCertificate, privateKey string) error {
@@ -66,10 +59,6 @@ func (h *Handler) updateTLSSecret(publicCertificate, privateKey string) error {
 func (h *Handler) updateTraefikTLSStore(secretName string) error {
 	tlsStore := generateTLSStore(secretName)
 	return h.apply.WithDynamicLookup().WithSetID(util.HarvesterChartReleaseName).ApplyObjects(tlsStore)
-}
-
-func (h *Handler) redeploySSLCertificateWorkload() error {
-	return h.redeployDeployment(util.CattleSystemNamespaceName, rancherDeploymentName)
 }
 
 /*
