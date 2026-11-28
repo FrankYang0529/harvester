@@ -224,3 +224,25 @@ func TestAuthenticateReadsThroughAStaleCache(t *testing.T) {
 	_, _, ok := other.Authenticate(bearerRequest(bearer))
 	assert.True(t, ok)
 }
+
+func TestIssuingAfterAPasswordChangeIgnoresAStaleCache(t *testing.T) {
+	f := newFixture(t, "admin")
+	oldCredential, err := f.clientset.CoreV1().Secrets(testNamespace).Get(t.Context(), CredentialSecretName, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.NoError(t, f.manager.ChangePassword("admin", "NewPassword-123"))
+
+	// The cache still has the old credential, as on a replica that has not seen the change.
+	stale := NewManager(testNamespace,
+		fakeclients.SecretClient(f.clientset.CoreV1().Secrets),
+		staleCache{secrets: map[string]*corev1.Secret{CredentialSecretName: oldCredential}})
+	stale.now = f.manager.now
+
+	_, _, err = stale.Login("admin", "admin", KindSession, "", time.Hour)
+	assert.ErrorIs(t, err, ErrInvalidCredentials, "the old password must not log in")
+	bearer, _, err := stale.Login("admin", "NewPassword-123", KindSession, "", time.Hour)
+	require.NoError(t, err)
+	assert.True(t, f.authenticates(bearer))
+	apiKey, _, err := stale.IssueToken(KindAPIKey, "", 0)
+	require.NoError(t, err)
+	assert.True(t, f.authenticates(apiKey))
+}

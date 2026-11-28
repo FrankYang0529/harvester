@@ -25,9 +25,11 @@ const (
 
 // Manager owns the admin credential and the tokens issued under it.
 //
-// Reads go to the informer cache first. A token Secret another replica created a moment ago
-// may not be in this replica's cache yet, and neither may a credential change, so a cache miss
-// and a digest mismatch are both checked again against the API server before a request fails.
+// Authentication reads the informer cache first. A token Secret another replica created a
+// moment ago may not be in this replica's cache yet, and neither may a credential change, so a
+// cache miss and a digest mismatch are both checked again against the API server before a
+// request fails. Issuing a token always reads the credential from the API server, so a token
+// issued right after a password change carries the new digest.
 type Manager struct {
 	namespace   string
 	secrets     ctlcorev1.SecretClient
@@ -71,7 +73,7 @@ func (m *Manager) Credential() (*Credential, error) {
 // Login checks username and password and issues a token of kind for admin.
 // It returns ErrInvalidCredentials when either one is wrong.
 func (m *Manager) Login(username, password string, kind Kind, description string, ttl time.Duration) (string, *Token, error) {
-	c, err := m.Credential()
+	c, err := m.credential(true)
 	if err != nil {
 		return "", nil, err
 	}
@@ -84,7 +86,7 @@ func (m *Manager) Login(username, password string, kind Kind, description string
 // IssueToken issues a token of kind for admin, under the current credential. A ttl of zero
 // means the token never expires.
 func (m *Manager) IssueToken(kind Kind, description string, ttl time.Duration) (string, *Token, error) {
-	c, err := m.Credential()
+	c, err := m.credential(true)
 	if err != nil {
 		return "", nil, err
 	}
@@ -111,7 +113,7 @@ func (m *Manager) issue(c *Credential, kind Kind, description string, ttl time.D
 // credential Harvester does not check itself, such as a ServiceAccount token, is bound to.
 // Deleting it, at expiry or after a password change, revokes that credential.
 func (m *Manager) NewBinding(kind Kind, namePrefix, description string, ttl time.Duration) (*corev1.Secret, error) {
-	c, err := m.Credential()
+	c, err := m.credential(true)
 	if err != nil {
 		return nil, err
 	}

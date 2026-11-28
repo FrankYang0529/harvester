@@ -35,7 +35,6 @@ func Register(ctx context.Context, management *config.Management, options config
 	nodeConfigs := management.NodeConfigFactory.Node().V1beta1().NodeConfig()
 	node := management.CoreFactory.Core().V1().Node()
 	rkeControlPlane := management.RKEFactory.Rke().V1().RKEControlPlane()
-	rancherSettings := management.RancherManagementFactory.Management().V3().Setting()
 	kubevirt := management.VirtFactory.Kubevirt().V1().KubeVirt()
 	namespaces := management.CoreFactory.Core().V1().Namespace()
 	dynamicClient, err := dynamic.NewForConfig(management.RestConfig)
@@ -73,8 +72,6 @@ func Register(ctx context.Context, management *config.Management, options config
 		nodeClient:           node,
 		nodeCache:            node.Cache(),
 		rkeControlPlaneCache: rkeControlPlane.Cache(),
-		rancherSettings:      rancherSettings,
-		rancherSettingsCache: rancherSettings.Cache(),
 		kubeVirtConfig:       kubevirt,
 		kubeVirtConfigCache:  kubevirt.Cache(),
 		namespaces:           namespaces,
@@ -94,28 +91,27 @@ func Register(ctx context.Context, management *config.Management, options config
 	}
 
 	syncers = map[string]syncerFunc{
-		harvSettings.AdditionalCASettingName:                     controller.syncAdditionalTrustedCAs,
-		harvSettings.ClusterRegistrationURLSettingName:           controller.registerCluster,
-		harvSettings.HTTPProxySettingName:                        controller.syncHTTPProxy,
-		harvSettings.LogLevelSettingName:                         controller.setLogLevel,
-		harvSettings.OvercommitConfigSettingName:                 controller.syncOvercommitConfig,
-		harvSettings.VipPoolsConfigSettingName:                   controller.syncVipPoolsConfig,
-		harvSettings.AutoDiskProvisionPathsSettingName:           controller.syncNDMAutoProvisionPaths,
-		harvSettings.SSLCertificatesSettingName:                  controller.syncSSLCertificate,
-		harvSettings.SSLParametersName:                           controller.syncSSLParameters,
-		harvSettings.ContainerdRegistrySettingName:               controller.syncContainerdRegistry,
-		harvSettings.NTPServersSettingName:                       controller.syncNodeConfig,
-		harvSettings.LonghornV2DataEngineSettingName:             controller.syncNodeConfig,
-		harvSettings.LonghornV2DataEngineHugepageSettingName:     controller.syncNodeConfig,
-		harvSettings.LonghornV2DataEngineMemorySizeSettingName:   controller.syncNodeConfig,
-		harvSettings.LHIMResourcesSettingName:                    controller.syncLHIMResources,
-		harvSettings.AutoRotateRKE2CertsSettingName:              controller.syncAutoRotateRKE2Certs,
-		harvSettings.KubeconfigDefaultTokenTTLMinutesSettingName: controller.syncKubeconfigTTL,
-		harvSettings.AdditionalGuestMemoryOverheadRatioName:      controller.syncAdditionalGuestMemoryOverheadRatio,
-		harvSettings.MaxHotplugRatioSettingName:                  controller.syncMaxHotplugRatio,
-		harvSettings.KubeVirtMigrationSettingName:                controller.syncKubeVirtMigration,
-		harvSettings.ClusterPodSecurityStandardSettingName:       controller.syncPodSecuritySetting,
-		harvSettings.TraefikDefaultTLSOptionsSettingName:         controller.syncTLSOption,
+		harvSettings.AdditionalCASettingName:                   controller.syncAdditionalTrustedCAs,
+		harvSettings.ClusterRegistrationURLSettingName:         controller.registerCluster,
+		harvSettings.HTTPProxySettingName:                      controller.syncHTTPProxy,
+		harvSettings.LogLevelSettingName:                       controller.setLogLevel,
+		harvSettings.OvercommitConfigSettingName:               controller.syncOvercommitConfig,
+		harvSettings.VipPoolsConfigSettingName:                 controller.syncVipPoolsConfig,
+		harvSettings.AutoDiskProvisionPathsSettingName:         controller.syncNDMAutoProvisionPaths,
+		harvSettings.SSLCertificatesSettingName:                controller.syncSSLCertificate,
+		harvSettings.SSLParametersName:                         controller.syncSSLParameters,
+		harvSettings.ContainerdRegistrySettingName:             controller.syncContainerdRegistry,
+		harvSettings.NTPServersSettingName:                     controller.syncNodeConfig,
+		harvSettings.LonghornV2DataEngineSettingName:           controller.syncNodeConfig,
+		harvSettings.LonghornV2DataEngineHugepageSettingName:   controller.syncNodeConfig,
+		harvSettings.LonghornV2DataEngineMemorySizeSettingName: controller.syncNodeConfig,
+		harvSettings.LHIMResourcesSettingName:                  controller.syncLHIMResources,
+		harvSettings.AutoRotateRKE2CertsSettingName:            controller.syncAutoRotateRKE2Certs,
+		harvSettings.AdditionalGuestMemoryOverheadRatioName:    controller.syncAdditionalGuestMemoryOverheadRatio,
+		harvSettings.MaxHotplugRatioSettingName:                controller.syncMaxHotplugRatio,
+		harvSettings.KubeVirtMigrationSettingName:              controller.syncKubeVirtMigration,
+		harvSettings.ClusterPodSecurityStandardSettingName:     controller.syncPodSecuritySetting,
+		harvSettings.TraefikDefaultTLSOptionsSettingName:       controller.syncTLSOption,
 		// for "backup-target" syncer, please check harvester-backup-target-controller
 		// for "storage-network" syncer, please check harvester-storage-network-controller
 		// for "vm-migration-network" syncer, please check harvester-vm-migration-network-controller

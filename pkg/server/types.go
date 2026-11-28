@@ -234,7 +234,10 @@ func (s *HarvesterServer) generateSteveServer(options config.Options) error {
 		return err
 	}
 
-	router, err := NewRouter(scaled, s.RESTConfig, options)
+	secrets := scaled.CoreFactory.Core().V1().Secret()
+	authManager := auth.NewManager(options.Namespace, secrets, secrets.Cache())
+
+	router, err := NewRouter(scaled, s.RESTConfig, options, authManager)
 	if err != nil {
 		return err
 	}
@@ -260,8 +263,6 @@ func (s *HarvesterServer) generateSteveServer(options config.Options) error {
 	s.steve.APIServer.Parser = dynamicURLBuilderParse
 	apiroot.Register(s.steve.BaseSchemas, []string{"v1", "v1/harvester"}, "proxy:/apis")
 
-	secrets := scaled.CoreFactory.Core().V1().Secret()
-	authManager := auth.NewManager(options.Namespace, secrets, secrets.Cache())
 	s.Handler = authManager.Middleware(s.steve)
 
 	s.startHooks = []StartHook{

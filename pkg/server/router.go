@@ -15,6 +15,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
+	"github.com/harvester/harvester/pkg/api/authcompat"
 	"github.com/harvester/harvester/pkg/api/backuptarget"
 	"github.com/harvester/harvester/pkg/api/forkliftproxy"
 	"github.com/harvester/harvester/pkg/api/kubeconfig"
@@ -22,6 +23,7 @@ import (
 	"github.com/harvester/harvester/pkg/api/readyz"
 	"github.com/harvester/harvester/pkg/api/supportbundle"
 	"github.com/harvester/harvester/pkg/api/uiinfo"
+	"github.com/harvester/harvester/pkg/auth"
 	"github.com/harvester/harvester/pkg/config"
 	harvesterServer "github.com/harvester/harvester/pkg/server/http"
 	"github.com/harvester/harvester/pkg/server/ui"
@@ -36,22 +38,24 @@ const (
 )
 
 type Router struct {
-	scaled     *config.Scaled
-	restConfig *rest.Config
-	options    config.Options
-	k8sClient  kubernetes.Interface
+	scaled      *config.Scaled
+	restConfig  *rest.Config
+	options     config.Options
+	k8sClient   kubernetes.Interface
+	authManager *auth.Manager
 }
 
-func NewRouter(scaled *config.Scaled, restConfig *rest.Config, options config.Options) (*Router, error) {
+func NewRouter(scaled *config.Scaled, restConfig *rest.Config, options config.Options, authManager *auth.Manager) (*Router, error) {
 	k8sClient, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {
 		return nil, err
 	}
 	return &Router{
-		scaled:     scaled,
-		restConfig: restConfig,
-		options:    options,
-		k8sClient:  k8sClient,
+		scaled:      scaled,
+		restConfig:  restConfig,
+		options:     options,
+		k8sClient:   k8sClient,
+		authManager: authManager,
 	}, nil
 }
 
@@ -66,6 +70,9 @@ func (r *Router) Routes(h router.Handlers) http.Handler {
 	m.Path("/").HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		http.Redirect(rw, req, "/dashboard/", http.StatusFound)
 	})
+
+	// The Rancher API paths the UI calls, served by Harvester itself
+	authcompat.NewHandler(r.authManager, r.scaled.RancherManagementFactory.Management().V3().Setting()).Routes(m, h.K8sResource)
 
 	// add a prefix based handler for forklift
 	forkliftProxyHandler := forkliftproxy.NewForkliftProxyHandler(r.scaled)
