@@ -31,6 +31,9 @@ const (
 	AdminUserID = "harvester-admin"
 	// AdminDisplayName is the name the UI shows for admin.
 	AdminDisplayName = "Default Admin"
+	// KubeconfigServiceAccount is the cluster-admin ServiceAccount, in the Harvester namespace,
+	// that the kubeconfigs admin downloads authenticate as.
+	KubeconfigServiceAccount = "harvester-admin-kubeconfig"
 
 	// CredentialSecretName is the Secret in the Harvester namespace that holds the admin password.
 	CredentialSecretName = "harvester-admin"

@@ -9,6 +9,7 @@ import (
 	"github.com/rancher/wrangler/v3/pkg/apply"
 	ctlcorev1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/core/v1"
 	"github.com/sirupsen/logrus"
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -73,7 +74,7 @@ func addAuthData(ctx context.Context, mgmt *config.Management, namespace string)
 	}, namespace); err != nil {
 		return err
 	}
-	return addAuthRoles(mgmt.Apply)
+	return addAuthRoles(mgmt.Apply, namespace)
 }
 
 func addAuthObjects(ctx context.Context, c authObjectClients, namespace string) error {
@@ -98,13 +99,29 @@ func addAuthObjects(ctx context.Context, c authObjectClients, namespace string) 
 	return nil
 }
 
-// addAuthRoles binds admin to cluster-admin and lets anonymous users read the settings the
-// login page shows.
-func addAuthRoles(apply apply.Apply) error {
+// addAuthRoles binds admin, and the ServiceAccount that downloaded kubeconfigs use, to
+// cluster-admin, and lets anonymous users read the settings the login page shows.
+func addAuthRoles(apply apply.Apply, namespace string) error {
 	return apply.
 		WithDynamicLookup().
 		WithSetID("harvester-auth").
 		ApplyObjects(
+			&corev1.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{Name: auth.KubeconfigServiceAccount, Namespace: namespace},
+			},
+			&rbacv1.ClusterRoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: auth.KubeconfigServiceAccount},
+				Subjects: []rbacv1.Subject{{
+					Kind:      rbacv1.ServiceAccountKind,
+					Name:      auth.KubeconfigServiceAccount,
+					Namespace: namespace,
+				}},
+				RoleRef: rbacv1.RoleRef{
+					APIGroup: rbacv1.GroupName,
+					Kind:     "ClusterRole",
+					Name:     "cluster-admin",
+				},
+			},
 			&rbacv1.ClusterRoleBinding{
 				ObjectMeta: metav1.ObjectMeta{Name: auth.AdminUserID},
 				Subjects: []rbacv1.Subject{{

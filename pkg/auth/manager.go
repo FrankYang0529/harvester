@@ -208,12 +208,16 @@ func (m *Manager) Token(name string) (*Token, error) {
 	return token, nil
 }
 
-// Revoke deletes the session or API key name. It refuses any other Secret.
+// Revoke deletes the token Secret name, of any kind. It refuses any other Secret.
 func (m *Manager) Revoke(name string) error {
-	if _, err := m.Token(name); err != nil {
+	secret, err := m.getSecret(name, false)
+	if err != nil {
 		return err
 	}
-	err := m.secrets.Delete(m.namespace, name, &metav1.DeleteOptions{})
+	if _, err := ParseToken(secret); err != nil {
+		return apierrors.NewNotFound(tokenResource, name)
+	}
+	err = m.secrets.Delete(m.namespace, name, &metav1.DeleteOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
 	}

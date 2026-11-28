@@ -14,8 +14,10 @@ import (
 	"github.com/rancher/wrangler/v3/pkg/schemas/validation"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/harvester/harvester/pkg/auth"
+	harvsettings "github.com/harvester/harvester/pkg/settings"
 )
 
 var badRequest = validation.ErrorCode{Code: "BadRequest", Status: http.StatusBadRequest}
@@ -24,16 +26,28 @@ var badRequest = validation.ErrorCode{Code: "BadRequest", Status: http.StatusBad
 type Handler struct {
 	auth *auth.Manager
 	// settings are Rancher's management.cattle.io settings, which keep the UI's options.
-	settings mgmtv3.SettingClient
+	settings  mgmtv3.SettingClient
+	kube      kubernetes.Interface
+	namespace string
+	// kubeconfigTTL returns the kubeconfig-default-token-ttl-minutes setting.
+	kubeconfigTTL func() string
 }
 
-func NewHandler(authManager *auth.Manager, settings mgmtv3.SettingClient) *Handler {
-	return &Handler{auth: authManager, settings: settings}
+// NewHandler returns the handler. namespace is the Harvester namespace.
+func NewHandler(authManager *auth.Manager, settings mgmtv3.SettingClient, kube kubernetes.Interface, namespace string) *Handler {
+	return &Handler{
+		auth:          authManager,
+		settings:      settings,
+		kube:          kube,
+		namespace:     namespace,
+		kubeconfigTTL: harvsettings.KubeconfigTTL.Get,
+	}
 }
 
 // Routes registers the endpoints on m. k8sResource serves a user other than admin from the
-// users CRD, as steve would.
-func (h *Handler) Routes(m *mux.Router, k8sResource http.Handler) {
+// users CRD, as steve would. k8sProxy is steve's proxy to the Kubernetes API, which
+// impersonates the request's user.
+func (h *Handler) Routes(m *mux.Router, k8sResource, k8sProxy http.Handler) {
 	m.Path("/v1-public/authproviders").Methods(http.MethodGet).HandlerFunc(h.authProviders)
 	m.Path("/v1-public/login").Methods(http.MethodPost).HandlerFunc(h.login)
 	m.Path("/v1/logout").Methods(http.MethodPost).HandlerFunc(h.logout)
@@ -44,6 +58,20 @@ func (h *Handler) Routes(m *mux.Router, k8sResource http.Handler) {
 	m.Path("/v1/{type:management\\.cattle\\.io\\.users}/{nameorns}").Methods(http.MethodGet).Handler(h.user(k8sResource))
 	m.Path("/v3/principals").Methods(http.MethodGet).HandlerFunc(h.principals)
 	m.Path("/v3/principals/{id}").Methods(http.MethodGet).HandlerFunc(h.principal)
+
+	m.Path("/rancherversion").Methods(http.MethodGet).HandlerFunc(h.rancherVersion)
+	m.Path("/v1/{type:ext\\.cattle\\.io\\.kubeconfigs?}").Methods(http.MethodPost).HandlerFunc(h.kubeconfig)
+	m.Path("/v1/userpreferences").Methods(http.MethodGet).HandlerFunc(h.preferences)
+	m.Path("/v1/userpreferences/{id}").Methods(http.MethodGet).HandlerFunc(h.preference)
+	m.Path("/v1/userpreferences/{id}").Methods(http.MethodPut).HandlerFunc(h.updatePreference)
+	m.Path("/v3/schemas").Methods(http.MethodGet).HandlerFunc(h.schemas)
+	m.Path("/v3/subscribe").Methods(http.MethodGet).HandlerFunc(h.subscribe)
+	m.Path("/v3/tokens").Methods(http.MethodGet).HandlerFunc(h.tokens)
+	m.Path("/v3/tokens").Methods(http.MethodPost).HandlerFunc(h.createToken)
+	m.Path("/v3/tokens/{id}").Methods(http.MethodGet).HandlerFunc(h.token)
+	m.Path("/v3/tokens/{id}").Methods(http.MethodDelete).HandlerFunc(h.deleteToken)
+	// Rancher's path to the local cluster's API. The UI's Longhorn link uses it.
+	m.PathPrefix("/k8s/clusters/local/").Handler(http.StripPrefix("/k8s/clusters/local", k8sProxy))
 }
 
 // settingValue returns a Rancher setting's value, its default when the value is empty, and

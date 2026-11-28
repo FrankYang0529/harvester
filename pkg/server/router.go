@@ -72,7 +72,8 @@ func (r *Router) Routes(h router.Handlers) http.Handler {
 	})
 
 	// The Rancher API paths the UI calls, served by Harvester itself
-	authcompat.NewHandler(r.authManager, r.scaled.RancherManagementFactory.Management().V3().Setting()).Routes(m, h.K8sResource)
+	authcompat.NewHandler(r.authManager, r.scaled.RancherManagementFactory.Management().V3().Setting(), r.k8sClient, r.options.Namespace).
+		Routes(m, h.K8sResource, h.K8sProxy)
 
 	// add a prefix based handler for forklift
 	forkliftProxyHandler := forkliftproxy.NewForkliftProxyHandler(r.scaled)

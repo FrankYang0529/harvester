@@ -12,26 +12,20 @@ import (
 	"github.com/harvester/harvester/pkg/config"
 )
 
-// createOnlySchemas are the ext.cattle.io types the UI creates. Routes serves the POSTs; the
-// schemas only advertise them, because the UI decides from a schema's collectionMethods
-// whether it may create one, and posts to its collection link.
-var createOnlySchemas = []string{
-	"ext.cattle.io.selfuser",
-	"ext.cattle.io.passwordchangerequest",
+// advertisedSchemas are the types Routes serves that the UI looks up in /v1/schemas: it
+// decides from a schema's methods whether it may create or update one, and uses its links.
+var advertisedSchemas = []schemas.Schema{
+	{ID: "ext.cattle.io.selfuser", CollectionMethods: []string{http.MethodPost}, ResourceMethods: []string{}},
+	{ID: "ext.cattle.io.passwordchangerequest", CollectionMethods: []string{http.MethodPost}, ResourceMethods: []string{}},
+	{ID: "ext.cattle.io.kubeconfig", CollectionMethods: []string{http.MethodPost}, ResourceMethods: []string{}},
+	{ID: "userpreference", CollectionMethods: []string{http.MethodGet}, ResourceMethods: []string{http.MethodGet, http.MethodPut}},
 }
 
 // RegisterSchema adds the schemas the UI looks for in /v1/schemas, and fills an empty setting
 // value from its default, as Rancher's steve does.
 func RegisterSchema(_ *config.Scaled, server *server.Server, _ config.Options) error {
-	for _, id := range createOnlySchemas {
-		server.BaseSchemas.MustAddSchema(types.APISchema{
-			Schema: &schemas.Schema{
-				ID:                id,
-				CollectionMethods: []string{http.MethodPost},
-				ResourceMethods:   []string{},
-			},
-			Store: &empty.Store{},
-		})
+	for i := range advertisedSchemas {
+		server.BaseSchemas.MustAddSchema(types.APISchema{Schema: &advertisedSchemas[i], Store: &empty.Store{}})
 	}
 	server.SchemaFactory.AddTemplate(steveschema.Template{
 		Group:     "management.cattle.io",

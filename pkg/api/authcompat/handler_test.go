@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -15,9 +16,14 @@ import (
 	mgmtv3 "github.com/rancher/rancher/pkg/generated/controllers/management.cattle.io/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	authenticationv1 "k8s.io/api/authentication/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/harvester/harvester/pkg/auth"
 	"github.com/harvester/harvester/pkg/generated/clientset/versioned/fake"
@@ -53,8 +59,14 @@ type testServer struct {
 	t        *testing.T
 	handler  http.Handler
 	settings *settingStore
-	// steve records a request that Routes handed to steve.
-	steve *http.Request
+	secrets  *fake.Clientset
+	kube     *k8sfake.Clientset
+	// steve and proxy record the request that Routes handed to steve's resource handler and
+	// to its Kubernetes proxy.
+	steve, proxy *http.Request
+	// tokenRequests records the TokenRequests the kubeconfig handler made.
+	tokenRequests []*authenticationv1.TokenRequest
+	kubeconfigTTL string
 }
 
 func newServer(t *testing.T) *testServer {
@@ -66,18 +78,42 @@ func newServer(t *testing.T) *testServer {
 	manager := auth.NewManager(namespace,
 		fakeclients.SecretClient(clientset.CoreV1().Secrets),
 		fakeclients.SecretCache(clientset.CoreV1().Secrets))
-	s := &testServer{t: t, settings: &settingStore{objects: map[string]*rancherv3.Setting{
+	s := &testServer{t: t, secrets: clientset, kubeconfigTTL: "0", settings: &settingStore{objects: map[string]*rancherv3.Setting{
 		"first-login": {ObjectMeta: metav1.ObjectMeta{Name: "first-login"}, Value: "true"},
 	}}}
+	s.kube = k8sfake.NewSimpleClientset(
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "vip", Namespace: namespace}, Data: map[string]string{"ip": "10.0.0.10"}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "kube-root-ca.crt", Namespace: "kube-system"}, Data: map[string]string{"ca.crt": testCA}},
+	)
+	s.kube.PrependReactor("create", "serviceaccounts", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		create, ok := action.(k8stesting.CreateActionImpl)
+		if !ok || action.GetSubresource() != "token" {
+			return false, nil, nil
+		}
+		tr := create.GetObject().(*authenticationv1.TokenRequest).DeepCopy()
+		tr.Name = create.Name
+		s.tokenRequests = append(s.tokenRequests, tr)
+		tr.Status.Token = "sa-token-" + strconv.Itoa(len(s.tokenRequests))
+		return true, tr, nil
+	})
+	h := NewHandler(manager, s.settings, s.kube, namespace)
+	h.kubeconfigTTL = func() string { return s.kubeconfigTTL }
 	m := mux.NewRouter()
 	m.UseEncodedPath()
-	NewHandler(manager, s.settings).Routes(m, http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
-		s.steve = req
-		rw.WriteHeader(http.StatusTeapot)
-	}))
+	h.Routes(m,
+		http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+			s.steve = req
+			rw.WriteHeader(http.StatusTeapot)
+		}),
+		http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+			s.proxy = req
+			rw.WriteHeader(http.StatusTeapot)
+		}))
 	s.handler = manager.Middleware(m)
 	return s
 }
+
+const testCA = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
 
 // browser is a browser session: it keeps cookies and sends the CSRF header like the UI does.
 type browser struct {
@@ -169,6 +205,10 @@ func TestExtTypesAnswerAtSingularAndPluralPaths(t *testing.T) {
 	for _, path := range []string{"/v1/ext.cattle.io.selfuser", "/v1/ext.cattle.io.selfusers"} {
 		rw := b.do(http.MethodPost, path, `{}`)
 		assert.Equal(t, http.StatusCreated, rw.Code, path)
+	}
+	for _, path := range []string{"/v1/ext.cattle.io.kubeconfig", "/v1/ext.cattle.io.kubeconfigs"} {
+		rw := b.do(http.MethodPost, path, uiKubeconfig)
+		assert.NotEqual(t, http.StatusNotFound, rw.Code, path)
 	}
 	for _, path := range []string{"/v1/ext.cattle.io.passwordchangerequest", "/v1/ext.cattle.io.passwordchangerequests"} {
 		rw := b.do(http.MethodPost, path, change("wrong", "Harvester-New-1"))
