@@ -4,7 +4,6 @@ import (
 	"crypto/subtle"
 	"fmt"
 	"net/http"
-	"net/url"
 	"runtime/debug"
 	"strings"
 
@@ -15,13 +14,14 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
+	"github.com/harvester/harvester/pkg/api/authcompat"
 	"github.com/harvester/harvester/pkg/api/backuptarget"
 	"github.com/harvester/harvester/pkg/api/forkliftproxy"
 	"github.com/harvester/harvester/pkg/api/kubeconfig"
-	"github.com/harvester/harvester/pkg/api/proxy"
 	"github.com/harvester/harvester/pkg/api/readyz"
 	"github.com/harvester/harvester/pkg/api/supportbundle"
 	"github.com/harvester/harvester/pkg/api/uiinfo"
+	"github.com/harvester/harvester/pkg/auth"
 	"github.com/harvester/harvester/pkg/config"
 	harvesterServer "github.com/harvester/harvester/pkg/server/http"
 	"github.com/harvester/harvester/pkg/server/ui"
@@ -30,28 +30,28 @@ import (
 )
 
 const (
-	localRKEStateSecretName = "local-rke-state"
-	serverTokenKey          = "serverToken"
-	defaultAdminUsername    = "admin"
+	defaultAdminUsername = "admin"
 )
 
 type Router struct {
-	scaled     *config.Scaled
-	restConfig *rest.Config
-	options    config.Options
-	k8sClient  kubernetes.Interface
+	scaled      *config.Scaled
+	restConfig  *rest.Config
+	options     config.Options
+	k8sClient   kubernetes.Interface
+	authManager *auth.Manager
 }
 
-func NewRouter(scaled *config.Scaled, restConfig *rest.Config, options config.Options) (*Router, error) {
+func NewRouter(scaled *config.Scaled, restConfig *rest.Config, options config.Options, authManager *auth.Manager) (*Router, error) {
 	k8sClient, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {
 		return nil, err
 	}
 	return &Router{
-		scaled:     scaled,
-		restConfig: restConfig,
-		options:    options,
-		k8sClient:  k8sClient,
+		scaled:      scaled,
+		restConfig:  restConfig,
+		options:     options,
+		k8sClient:   k8sClient,
+		authManager: authManager,
 	}, nil
 }
 
@@ -66,6 +66,10 @@ func (r *Router) Routes(h router.Handlers) http.Handler {
 	m.Path("/").HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		http.Redirect(rw, req, "/dashboard/", http.StatusFound)
 	})
+
+	// The Rancher API paths the UI calls, served by Harvester itself
+	authcompat.NewHandler(r.authManager, r.scaled.RancherManagementFactory.Management().V3().Setting(), r.k8sClient, r.options.Namespace).
+		Routes(m, h.K8sResource, h.K8sProxy)
 
 	// add a prefix based handler for forklift
 	forkliftProxyHandler := forkliftproxy.NewForkliftProxyHandler(r.scaled)
@@ -89,7 +93,7 @@ func (r *Router) Routes(h router.Handlers) http.Handler {
 
 	readyzHandlerv1 := harvesterServer.NewHandler(readyz.NewReadyzHandler(
 		r.scaled.CoreFactory.Core().V1().Pod().Cache(),
-		r.scaled.Management.RKEFactory.Rke().V1().RKEControlPlane().Cache()))
+		r.scaled.CoreFactory.Core().V1().Node().Cache()))
 	m.Path("/v1/harvester/readyz").Methods("GET").Handler(authMiddleware(r.scaled.CoreFactory.Core().V1().Secret().Cache(), readyzHandlerv1))
 
 	// --- END of preposition routes ---
@@ -120,21 +124,6 @@ func (r *Router) Routes(h router.Handlers) http.Handler {
 	vueUI := ui.Vue
 	m.Handle("/dashboard/", vueUI.IndexFile())
 	m.PathPrefix("/dashboard/").Handler(vueUI.IndexFileOnNotFound())
-
-	if r.options.RancherURL != "" {
-		host, scheme, err := parseRancherServerURL(r.options.RancherURL)
-		if err != nil {
-			logrus.Fatal(err)
-		}
-		rancherHandler := &proxy.Handler{
-			Host:   host,
-			Scheme: scheme,
-		}
-		m.PathPrefix("/v3-public/").Handler(rancherHandler)
-		m.PathPrefix("/v3/").Handler(rancherHandler)
-		m.PathPrefix("/v1/userpreferences").Handler(rancherHandler)
-		m.PathPrefix("/v1/management.cattle.io.setting").Handler(rancherHandler)
-	}
 
 	m.NotFoundHandler = router.Routes(h)
 
@@ -181,14 +170,14 @@ func validateToken(actualToken, providedToken string) error {
 }
 
 func getTokenFromSecret(secretCache ctlcorev1.SecretCache) (string, error) {
-	secret, err := secretCache.Get(util.FleetLocalNamespaceName, localRKEStateSecretName)
+	secret, err := secretCache.Get(util.HarvesterSystemNamespaceName, util.ClusterTokenSecretName)
 	if err != nil {
-		return "", fmt.Errorf("failed to get secret %s/%s: %s", util.FleetLocalNamespaceName, localRKEStateSecretName, err.Error())
+		return "", fmt.Errorf("failed to get secret %s/%s: %s", util.HarvesterSystemNamespaceName, util.ClusterTokenSecretName, err.Error())
 	}
 
-	tokenBytes, ok := secret.Data[serverTokenKey]
+	tokenBytes, ok := secret.Data[util.ClusterTokenSecretKey]
 	if !ok {
-		return "", fmt.Errorf("token key %s not found in secret", serverTokenKey)
+		return "", fmt.Errorf("token key %s not found in secret", util.ClusterTokenSecretKey)
 	}
 
 	if len(tokenBytes) == 0 {
@@ -214,25 +203,9 @@ func recoveryMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func parseRancherServerURL(endpoint string) (string, string, error) {
-	if endpoint == "" {
-		return "", "", nil
-	}
-
-	u, err := url.Parse(endpoint)
-	if err != nil {
-		return "", "", err
-	}
-
-	return u.Host, u.Scheme, nil
-}
-
 func verifyAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// limit access to admin user
-		extraUsername := r.Header.Get("Impersonate-Extra-Username")
-		logrus.Infof("Impersonate-Extra-Username: %s", extraUsername)
-		if extraUsername == "" {
+		if _, ok := util.AuthenticatedUser(r.Context()); !ok {
 			w.WriteHeader(http.StatusUnauthorized)
 			w.Write([]byte("Unauthorized")) // nolint: errcheck
 			return

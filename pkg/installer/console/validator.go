@@ -316,6 +316,14 @@ func checkToken(token string) error {
 	return nil
 }
 
+// fullTokenPattern matches the full token of a cluster, K10<CA hash>::<user>:<secret>. A joining node
+// checks the cluster CA against that hash. With a bare token it trusts whatever CA the server shows.
+var fullTokenPattern = regexp.MustCompile(`^K10[0-9a-fA-F]{64}::`)
+
+func hasCAHash(token string) bool {
+	return fullTokenPattern.MatchString(token)
+}
+
 func checkPersistentStatePath(path string) error {
 	if !filepath.IsAbs(path) {
 		return errors.New("Invalid path. PersistentStatePath must be an absolute path")

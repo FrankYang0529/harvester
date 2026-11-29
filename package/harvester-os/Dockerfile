@@ -17,6 +17,8 @@ RUN curl -sfL https://github.com/rancher/wharfie/releases/download/${WHARFIE_VER
 
 COPY files/ /
 RUN chmod 0600 /system/oem/*
+# The base image's rancherd defaults configure the embedded Rancher, which Harvester no longer runs.
+RUN rm -f /usr/share/rancher/rancherd/config.yaml.d/50-defaults.yaml
 
 COPY harvester-release.yaml /etc/
 

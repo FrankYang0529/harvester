@@ -17,6 +17,7 @@ import (
 
 	"github.com/harvester/harvester/pkg/cmd"
 	"github.com/harvester/harvester/pkg/config"
+	"github.com/harvester/harvester/pkg/managedchart"
 	"github.com/harvester/harvester/pkg/server"
 	"github.com/harvester/harvester/pkg/util/acceleratedio"
 	kopiautil "github.com/harvester/harvester/pkg/util/kopia"
@@ -36,6 +37,13 @@ func main() {
 	}
 	if len(os.Args) > 1 && os.Args[1] == kopiautil.PrepareSubcommand {
 		if err := kopiautil.Prepare(context.Background()); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == managedchart.Subcommand {
+		if err := managedchart.Run(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -79,24 +87,11 @@ func main() {
 			Usage:       "Enable HCI mode. Additional controllers are registered in HCI mode",
 			Destination: &options.HCIMode,
 		},
-		cli.BoolFlag{
-			Name:        "rancher-embedded",
-			EnvVar:      "RANCHER_EMBEDDED",
-			Usage:       "Specify whether the Harvester is running with embedded Rancher mode, default to false",
-			Destination: &options.RancherEmbedded,
-		},
 		cli.BoolTFlag{
 			Name:        "sql-cache",
 			EnvVar:      "HARVESTER_SQL_CACHE",
 			Usage:       "Serve the resource lists of the API from a SQL cache, default to true",
 			Destination: &options.SQLCache,
-		},
-		cli.StringFlag{
-			Name:        "rancher-server-url",
-			EnvVar:      "RANCHER_SERVER_URL",
-			Usage:       "Specify the URL to connect to the Rancher server",
-			Destination: &options.RancherURL,
-			Hidden:      true,
 		},
 	}
 

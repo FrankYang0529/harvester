@@ -154,8 +154,6 @@ func Validation(clients *clients.Clients, options *config.Options, crdExists boo
 			clients.HarvesterFactory.Harvesterhci().V1beta1().Addon().Cache(),
 			clients.Core.Node().Cache(),
 			clients.LonghornFactory.Longhorn().V1beta2().Volume().Cache(),
-			clients.ClusterFactory.Cluster().V1beta1().Cluster().Cache(),
-			clients.ClusterFactory.Cluster().V1beta1().Machine().Cache(),
 			clients.RancherManagementFactory.Management().V3().ManagedChart().Cache(),
 			clients.HarvesterFactory.Harvesterhci().V1beta1().Version().Cache(),
 			clients.HarvesterFactory.Harvesterhci().V1beta1().VirtualMachineBackup().Cache(),

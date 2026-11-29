@@ -3,6 +3,7 @@ package setting
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,17 +13,14 @@ import (
 	ctlnodev1 "github.com/harvester/node-manager/pkg/generated/controllers/node.harvesterhci.io/v1beta1"
 	ctlhelmv1 "github.com/k3s-io/helm-controller/pkg/generated/controllers/helm.cattle.io/v1"
 	ctlmgmtv3 "github.com/rancher/rancher/pkg/generated/controllers/management.cattle.io/v3"
-	provisioningv1 "github.com/rancher/rancher/pkg/generated/controllers/provisioning.cattle.io/v1"
-	ctlrkev1 "github.com/rancher/rancher/pkg/generated/controllers/rke.cattle.io/v1"
 	"github.com/rancher/wrangler/v3/pkg/apply"
 	v1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/apps/v1"
 	ctlcorev1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/core/v1"
 	"github.com/rancher/wrangler/v3/pkg/slice"
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/dynamic"
 
 	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
-	ctldiscoveryv1 "github.com/harvester/harvester/pkg/generated/controllers/discovery.k8s.io/v1"
 	"github.com/harvester/harvester/pkg/generated/controllers/harvesterhci.io/v1beta1"
 	kubevirtv1 "github.com/harvester/harvester/pkg/generated/controllers/kubevirt.io/v1"
 	ctllhv1 "github.com/harvester/harvester/pkg/generated/controllers/longhorn.io/v1beta2"
@@ -33,12 +31,15 @@ import (
 
 type syncerFunc func(*harvesterv1.Setting) error
 
+// A syncer returns an error that wraps errSettingNotSupported for a value that this cluster
+// cannot apply. The setting shows the error, and the controller does not retry it.
+var errSettingNotSupported = errors.New("not supported")
+
 var (
 	syncers map[string]syncerFunc
 	// bootstrapSettings are the setting that syncs on bootstrap
 	bootstrapSettings = []string{
 		settings.SSLCertificatesSettingName,
-		settings.KubeconfigDefaultTokenTTLMinutesSettingName,
 		// We need to sync overcommit config on bootstrap
 		// Now, storage overcommit was aligned with Longhorn setting,
 		settings.OvercommitConfigSettingName,
@@ -47,9 +48,7 @@ var (
 		settings.TraefikDefaultTLSOptionsSettingName,
 	}
 	skipHashCheckSettings = []string{
-		settings.AutoRotateRKE2CertsSettingName,
 		settings.LogLevelSettingName,
-		settings.KubeconfigDefaultTokenTTLMinutesSettingName,
 		settings.AdditionalGuestMemoryOverheadRatioName,
 		settings.ClusterPodSecurityStandardSettingName,
 	}
@@ -59,8 +58,6 @@ type Handler struct {
 	namespace            string
 	httpClient           http.Client
 	apply                apply.Apply
-	clusterCache         provisioningv1.ClusterCache
-	clusters             provisioningv1.ClusterClient
 	settings             v1beta1.SettingClient
 	settingCache         v1beta1.SettingCache
 	settingController    v1beta1.SettingController
@@ -77,7 +74,6 @@ type Handler struct {
 	longhornVolumeCache  ctllhv1.VolumeCache
 	configmaps           ctlcorev1.ConfigMapClient
 	configmapCache       ctlcorev1.ConfigMapCache
-	endpointSliceCache   ctldiscoveryv1.EndpointSliceCache
 	managedCharts        ctlmgmtv3.ManagedChartClient
 	managedChartCache    ctlmgmtv3.ManagedChartCache
 	helmChartConfigs     ctlhelmv1.HelmChartConfigClient
@@ -86,9 +82,6 @@ type Handler struct {
 	nodeCache            ctlcorev1.NodeCache
 	nodeConfigs          ctlnodev1.NodeConfigClient
 	nodeConfigsCache     ctlnodev1.NodeConfigCache
-	rkeControlPlaneCache ctlrkev1.RKEControlPlaneCache
-	rancherSettings      ctlmgmtv3.SettingClient
-	rancherSettingsCache ctlmgmtv3.SettingCache
 	kubeVirtConfig       kubevirtv1.KubeVirtClient
 	kubeVirtConfigCache  kubevirtv1.KubeVirtCache
 	namespaces           ctlcorev1.NamespaceClient
@@ -137,6 +130,9 @@ func (h *Handler) settingOnChanged(_ string, setting *harvesterv1.Setting) (*har
 		if updateErr := h.setConfiguredCondition(toUpdate, err); updateErr != nil {
 			return setting, updateErr
 		}
+		if errors.Is(err, errSettingNotSupported) {
+			return setting, nil
+		}
 	}
 
 	return setting, err
@@ -167,7 +163,7 @@ func (h *Handler) setConfiguredCondition(settingCopy *harvesterv1.Setting, err e
 func (h *Handler) updateBackupSecret(data map[string]string) error {
 	secret, err := h.secretCache.Get(util.LonghornSystemNamespaceName, util.BackupTargetSecretName)
 	if err != nil {
-		if errors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
 			return nil
 		}
 		return err

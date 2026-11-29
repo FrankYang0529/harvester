@@ -1,0 +1,10 @@
+# Charts that Harvester deploys from harvester-cluster-repo in place of the
+# embedded Rancher. Each version is the one Rancher v2.15.3 installs, so an
+# upgrade can adopt the release that Rancher created.
+
+# Branch of github.com/rancher/charts that holds the chart archives.
+SYSTEM_CHARTS_BRANCH="release-v2.15"
+# fleetVersion in Rancher's build.yaml.
+FLEET_CHART_VERSION="110.0.3+up0.16.3"
+# CATTLE_SYSTEM_UPGRADE_CONTROLLER_CHART_VERSION in Rancher's package/Dockerfile.
+SYSTEM_UPGRADE_CONTROLLER_CHART_VERSION="110.0.0"

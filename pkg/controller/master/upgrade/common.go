@@ -645,7 +645,7 @@ func applyNodeJob(upgrade *harvesterv1.Upgrade, repoInfo *repoinfo.RepoInfo, nod
 	privileged := true
 	return &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      name.SafeConcatName(upgrade.Name, jobType, nodeName),
+			Name:      nodeJobName(upgrade, jobType, nodeName),
 			Namespace: upgrade.Namespace,
 			Labels: map[string]string{
 				harvesterUpgradeLabel:          upgrade.Name,

@@ -1,0 +1,28 @@
+{{- if .Values.ingress.enabled }}
+{{- if eq (int .Values.service.harvester.httpPort) 0 }}
+{{- fail "ingress.enabled needs service.harvester.httpPort, the port traefik sends requests to" }}
+{{- end }}
+# Serves the UI and the API at https://<VIP>/. traefik terminates TLS with its default
+# TLSStore certificate and sends requests to Harvester's HTTP port, which only traefik and
+# cattle-system may reach (see harvester-np.yaml).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: harvester
+  labels:
+{{ include "harvester.labels" . | indent 4 }}
+    app.kubernetes.io/name: harvester
+    app.kubernetes.io/component: apiserver
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  rules:
+  - http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: harvester
+            port:
+              name: http
+{{- end }}

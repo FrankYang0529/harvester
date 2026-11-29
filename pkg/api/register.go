@@ -5,6 +5,7 @@ import (
 
 	"github.com/rancher/steve/pkg/server"
 
+	"github.com/harvester/harvester/pkg/api/authcompat"
 	"github.com/harvester/harvester/pkg/api/cluster"
 	"github.com/harvester/harvester/pkg/api/image"
 	"github.com/harvester/harvester/pkg/api/keypair"
@@ -42,5 +43,6 @@ func Setup(ctx context.Context, server *server.Server, _ *server.Controllers, op
 		volumesnapshot.RegisterSchema,
 		cluster.RegisterSchema,
 		namespace.RegisterSchema,
+		authcompat.RegisterSchema,
 	)
 }

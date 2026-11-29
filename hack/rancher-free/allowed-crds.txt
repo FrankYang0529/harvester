@@ -1,0 +1,25 @@
+# CRDs allowed in the cattle.io and cluster.x-k8s.io API groups on a Rancher-free cluster.
+# invariants.sh flags every CRD in those groups that matches no entry below.
+# One CRD name or shell glob over CRD names per line; '#' comments and blank lines are ignored.
+
+# RKE2
+addons.k3s.cattle.io
+etcdsnapshotfiles.k3s.cattle.io
+helmcharts.helm.cattle.io
+helmchartconfigs.helm.cattle.io
+
+# fleet stays, now installed by Harvester as a standalone chart
+*.fleet.cattle.io
+
+# ManagedChart stays, served by Harvester's managedchart-controller
+managedcharts.management.cattle.io
+
+# system-upgrade-controller
+plans.upgrade.cattle.io
+
+# Harvester's own auth and the Rancher-compatible API for the UI (pkg/data)
+apiservices.management.cattle.io
+clusters.management.cattle.io
+features.management.cattle.io
+settings.management.cattle.io
+users.management.cattle.io

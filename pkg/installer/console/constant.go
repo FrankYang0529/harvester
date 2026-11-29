@@ -101,7 +101,8 @@ const (
 	clusterNetworkNote           = "Note: Defaults are pre-filled. For dual-stack, use comma-separated IPv4,IPv6 values (pod 10.52.0.0/16,fd52::/56; service 10.53.0.0/16,fd53::/112; DNS 10.53.0.10,fd53::a), with IPv4 first. DNS must be within the service CIDR; pod and service CIDRs must not overlap."
 
 	clusterTokenCreateNote = "Note: The token is used for adding nodes to the cluster"
-	clusterTokenJoinNote   = "Note: Input the token of the existing cluster"
+	clusterTokenJoinNote   = "Note: Input the full token. Get it with \"rancherd get-token --full\" on a management node"
+	bareTokenWarning       = "WARNING: This token has no CA hash, so this node cannot verify the certificate of the cluster it joins."
 	serverURLNote          = "Note: Input VIP/domain name of the management node"
 	proxyNote              = "Note: In the form of \"http://[[user][:pass]@]host[:port]/\"."
 	sshKeyNote             = "For example: https://github.com/<username>.keys"

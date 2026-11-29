@@ -41,7 +41,9 @@ import (
 )
 
 const (
-	rancherManagementPort = "443"
+	// supervisorPort is where the RKE2 supervisor of a management node listens. Joining
+	// nodes register there.
+	supervisorPort        = "9345"
 	defaultHTTPTimeout    = 15 * time.Second
 	automaticCmdline      = "harvester.automatic"
 	installFailureMessage = `
@@ -318,6 +320,19 @@ func getFormattedServerURL(addr string) (string, error) {
 	}
 
 	return parsedURL.String(), nil
+}
+
+// getSupervisorPingURL returns the /ping URL of the RKE2 supervisor on the host of serverURL,
+// a URL from getFormattedServerURL. Port 443 of that host is Harvester's ingress, which
+// answers an anonymous request with 401, so a join checks the supervisor instead.
+func getSupervisorPingURL(serverURL string) (string, error) {
+	u, err := url.Parse(serverURL)
+	if err != nil {
+		return "", err
+	}
+	u.Host = net.JoinHostPort(u.Hostname(), supervisorPort)
+	u.Path = "/ping"
+	return u.String(), nil
 }
 
 func getServerURLFromRancherdConfig(data []byte) (string, error) {

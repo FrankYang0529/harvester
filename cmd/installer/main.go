@@ -73,6 +73,25 @@ Executes the Harvester installer if no command is specified.`,
 					}
 				},
 			},
+			{
+				Name:  "render-system-charts",
+				Usage: "Print the HelmCharts of fleet, the ManagedChart controller and the system-upgrade-controller that a fresh install applies",
+				Flags: []cli.Flag{
+					&cli.StringFlag{Name: "harvester-chart-version", Required: true, Usage: "version of the harvester-managedchart-controller chart"},
+					&cli.StringFlag{Name: "fleet-chart-version", Required: true, Usage: "version of the fleet-crd and fleet charts"},
+					&cli.StringFlag{Name: "suc-chart-version", Required: true, Usage: "version of the system-upgrade-controller chart"},
+					&cli.StringFlag{Name: "system-default-registry", Usage: "registry of the chart images, empty for the default"},
+				},
+				Action: func(_ context.Context, cmd *cli.Command) error {
+					rendered, err := config.RenderSystemCharts(cmd.String("harvester-chart-version"), cmd.String("fleet-chart-version"),
+						cmd.String("suc-chart-version"), cmd.String("system-default-registry"))
+					if err != nil {
+						return err
+					}
+					fmt.Print(rendered)
+					return nil
+				},
+			},
 		},
 	}
 

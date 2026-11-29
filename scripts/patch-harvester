@@ -23,20 +23,24 @@ replace_harvester_image_repo()
 echo "Replace the Harvester chart version to ${CHART_VERSION}"
 yq e -i '.version = "'"${CHART_VERSION}"'"' ./deploy/charts/harvester/Chart.yaml
 yq e -i '.version = "'"${CHART_VERSION}"'"' ./deploy/charts/harvester-crd/Chart.yaml
+yq e -i '.version = "'"${CHART_VERSION}"'"' ./deploy/charts/harvester-managedchart-controller/Chart.yaml
 
 echo "Replace the Harvester appVersion to ${APP_VERSION}"
 yq e -i '.appVersion = "'"${APP_VERSION}"'"' ./deploy/charts/harvester/Chart.yaml
 yq e -i '.appVersion = "'"${APP_VERSION}"'"' ./deploy/charts/harvester-crd/Chart.yaml
+yq e -i '.appVersion = "'"${APP_VERSION}"'"' ./deploy/charts/harvester-managedchart-controller/Chart.yaml
 
 echo "Replace the Harvester image tag to ${IMAGE_PUSH_TAG}"
 yq e -i '.containers.apiserver.image.tag = "'"${IMAGE_PUSH_TAG}"'"' ./deploy/charts/harvester/values.yaml
 yq e -i '.webhook.image.tag = "'"${IMAGE_PUSH_TAG}"'"' ./deploy/charts/harvester/values.yaml
 yq e -i '.upgrade.image.tag = "'"${IMAGE_PUSH_TAG}"'"' ./deploy/charts/harvester/values.yaml
+yq e -i '.image.tag = "'"${IMAGE_PUSH_TAG}"'"' ./deploy/charts/harvester-managedchart-controller/values.yaml
 
 echo "Replace the Harvester image repo to ${REPO}"
 replace_harvester_image_repo '.containers.apiserver.image.repository'
 replace_harvester_image_repo '.webhook.image.repository'
 replace_harvester_image_repo '.upgrade.image.repository'
+replace_image_repo ./deploy/charts/harvester-managedchart-controller/values.yaml '.image.repository' "${REPO}"
 
 replace_longhorn_image_registry()
 {

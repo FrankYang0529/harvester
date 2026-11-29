@@ -1,0 +1,21 @@
+## The controller runs from the Harvester image as `harvester managedchart-controller`.
+image:
+  repository: rancher/harvester
+  tag: master-head
+  imagePullPolicy: IfNotPresent
+
+## Maps a ManagedChart's spec.repoName to the URL of a Helm repo.
+repos:
+  harvester-charts: http://harvester-cluster-repo.cattle-system/charts
+
+## Number of ManagedCharts reconciled in parallel.
+threadiness: 5
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 64Mi
+
+nodeSelector: {}
+
+tolerations: []

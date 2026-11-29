@@ -14,7 +14,6 @@ import (
 	"k8s.io/client-go/rest"
 
 	ctlcdiv1 "github.com/harvester/harvester/pkg/generated/controllers/cdi.kubevirt.io"
-	ctlclusterv1 "github.com/harvester/harvester/pkg/generated/controllers/cluster.x-k8s.io"
 	ctlharvestercorev1 "github.com/harvester/harvester/pkg/generated/controllers/core"
 	ctldiscoveryv1 "github.com/harvester/harvester/pkg/generated/controllers/discovery.k8s.io"
 	ctlharvesterv1 "github.com/harvester/harvester/pkg/generated/controllers/harvesterhci.io"
@@ -40,7 +39,6 @@ type Clients struct {
 	FleetFactory             *ctlfleetv1.Factory
 	StorageFactory           *storagev1.Factory
 	LonghornFactory          *ctllonghornv1.Factory
-	ClusterFactory           *ctlclusterv1.Factory
 	RancherManagementFactory *rancherv3.Factory
 	CoreFactory              *ctrlcorev1.Factory
 	DiscoveryFactory         *ctldiscoveryv1.Factory
@@ -138,11 +136,6 @@ func New(ctx context.Context, rest *rest.Config, threadiness int, crdExists bool
 		return nil, err
 	}
 
-	clusterFactory, err := ctlclusterv1.NewFactoryFromConfigWithOptions(rest, clients.FactoryOptions)
-	if err != nil {
-		return nil, err
-	}
-
 	rancherFactory, err := rancherv3.NewFactoryFromConfigWithOptions(rest, clients.FactoryOptions)
 	if err != nil {
 		return nil, err
@@ -210,7 +203,6 @@ func New(ctx context.Context, rest *rest.Config, threadiness int, crdExists bool
 		FleetFactory:             fleetFactory,
 		StorageFactory:           storageFactory,
 		LonghornFactory:          longhornFactory,
-		ClusterFactory:           clusterFactory,
 		RancherManagementFactory: rancherFactory,
 		CoreFactory:              coreFactory,
 		DiscoveryFactory:         discoveryFactory,

@@ -6,10 +6,7 @@ import (
 	ctlnodeharvester "github.com/harvester/node-manager/pkg/generated/controllers/node.harvesterhci.io"
 	helmv1 "github.com/k3s-io/helm-controller/pkg/generated/controllers/helm.cattle.io"
 	"github.com/rancher/lasso/pkg/controller"
-	catalogv1 "github.com/rancher/rancher/pkg/generated/controllers/catalog.cattle.io"
 	rancherv3 "github.com/rancher/rancher/pkg/generated/controllers/management.cattle.io"
-	provisioningv1 "github.com/rancher/rancher/pkg/generated/controllers/provisioning.cattle.io"
-	rkev1 "github.com/rancher/rancher/pkg/generated/controllers/rke.cattle.io"
 	"github.com/rancher/wrangler/v3/pkg/apply"
 	appsv1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/apps"
 	batchv1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/batch"
@@ -29,7 +26,6 @@ import (
 	ctlharvesterappsv1 "github.com/harvester/harvester/pkg/generated/controllers/apps"
 	ctlharvbatchv1 "github.com/harvester/harvester/pkg/generated/controllers/batch"
 	ctlcdiv1 "github.com/harvester/harvester/pkg/generated/controllers/cdi.kubevirt.io"
-	cluster "github.com/harvester/harvester/pkg/generated/controllers/cluster.x-k8s.io"
 	ctlharvcorev1 "github.com/harvester/harvester/pkg/generated/controllers/core"
 	ctldiscoveryv1 "github.com/harvester/harvester/pkg/generated/controllers/discovery.k8s.io"
 	ctlharvesterv1 "github.com/harvester/harvester/pkg/generated/controllers/harvesterhci.io"
@@ -57,10 +53,8 @@ type Options struct {
 	HTTPListenPort  int
 	HTTPSListenPort int
 
-	RancherEmbedded bool
-	RancherURL      string
-	HCIMode         bool
-	SQLCache        bool
+	HCIMode  bool
+	SQLCache bool
 }
 
 type Scaled struct {
@@ -112,17 +106,13 @@ type Management struct {
 	StorageFactory            *storagev1.Factory
 	SnapshotFactory           *snapshotv1.Factory
 	LonghornFactory           *longhornv1.Factory
-	ProvisioningFactory       *provisioningv1.Factory
-	CatalogFactory            *catalogv1.Factory
 	RancherManagementFactory  *rancherv3.Factory
 	MonitoringFactory         *monitoringv1.Factory
 	HelmFactory               *helmv1.Factory
 	ControllerRevisionFactory *ctlharvesterappsv1.Factory
 	NetworkingFactory         *networking.Factory
 	UpgradeFactory            *upgrade.Factory
-	ClusterFactory            *cluster.Factory
 	NodeConfigFactory         *ctlnodeharvester.Factory
-	RKEFactory                *rkev1.Factory
 	CdiFactory                *ctlcdiv1.Factory
 	CdiUploadFactory          *ctlcdiuploadv1.Factory
 
@@ -401,20 +391,6 @@ func setupManagement(ctx context.Context, restConfig *rest.Config, opts *generic
 	management.SnapshotFactory = snapshot
 	management.starters = append(management.starters, snapshot)
 
-	provisioning, err := provisioningv1.NewFactoryFromConfigWithOptions(restConfig, opts)
-	if err != nil {
-		return nil, err
-	}
-	management.ProvisioningFactory = provisioning
-	management.starters = append(management.starters, provisioning)
-
-	catalog, err := catalogv1.NewFactoryFromConfigWithOptions(restConfig, opts)
-	if err != nil {
-		return nil, err
-	}
-	management.CatalogFactory = catalog
-	management.starters = append(management.starters, catalog)
-
 	helm, err := helmv1.NewFactoryFromConfigWithOptions(restConfig, (*helmv1.FactoryOptions)(opts))
 	if err != nil {
 		return nil, err
@@ -436,13 +412,6 @@ func setupManagement(ctx context.Context, restConfig *rest.Config, opts *generic
 	management.RancherManagementFactory = rancher
 	management.starters = append(management.starters, rancher)
 
-	cluster, err := cluster.NewFactoryFromConfigWithOptions(restConfig, opts)
-	if err != nil {
-		return nil, err
-	}
-	management.ClusterFactory = cluster
-	management.starters = append(management.starters, cluster)
-
 	logging, err := loggingv1.NewFactoryFromConfigWithOptions(restConfig, opts)
 	if err != nil {
 		return nil, err
@@ -463,13 +432,6 @@ func setupManagement(ctx context.Context, restConfig *rest.Config, opts *generic
 	}
 	management.NodeConfigFactory = nodeconfig
 	management.starters = append(management.starters, nodeconfig)
-
-	rke, err := rkev1.NewFactoryFromConfigWithOptions(restConfig, opts)
-	if err != nil {
-		return nil, err
-	}
-	management.RKEFactory = rke
-	management.starters = append(management.starters, rke)
 
 	management.RestConfig = restConfig
 	management.ClientSet, err = kubernetes.NewForConfig(restConfig)

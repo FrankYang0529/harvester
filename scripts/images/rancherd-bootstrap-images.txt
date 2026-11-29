@@ -1,2 +1,1 @@
-rancher/system-agent-installer-rancher:$RANCHER_VERSION
 rancher/system-agent-installer-rke2:$RKE2_VERSION

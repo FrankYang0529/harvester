@@ -26,6 +26,7 @@ import (
 	"github.com/harvester/harvester/pkg/config"
 	"github.com/harvester/harvester/pkg/util"
 	utilHelm "github.com/harvester/harvester/pkg/util/helm"
+	"github.com/harvester/harvester/pkg/util/rke2restart"
 )
 
 const (
@@ -51,8 +52,12 @@ const (
 
 	promoteScriptsMountPath = "/harvester-helpers"
 	promoteScript           = "/harvester-helpers/promote.sh"
+	// promoteWitnessArg tells promote.sh to make the node an etcd-only server.
+	promoteWitnessArg       = "witness"
 	helperConfigMapName     = "harvester-helpers"
 	releaseAppHarvesterName = "harvester"
+
+	restartLeaseRetryInterval = 15 * time.Second
 )
 
 var (
@@ -73,6 +78,8 @@ type PromoteHandler struct {
 	recorder  record.EventRecorder
 	namespace string
 	clientset kubernetes.Interface
+	// A promotion restarts RKE2 on its node, so it holds the RKE2 restart lease.
+	restartLease *rke2restart.Lease
 }
 
 // PromoteRegister registers the node controller
@@ -81,13 +88,14 @@ func PromoteRegister(ctx context.Context, management *config.Management, options
 	jobs := management.BatchFactory.Batch().V1().Job()
 
 	promoteController := &PromoteHandler{
-		nodes:     nodes,
-		nodeCache: nodes.Cache(),
-		jobs:      jobs,
-		jobCache:  jobs.Cache(),
-		recorder:  management.NewRecorder("harvester-"+promoteControllerName, "", ""),
-		clientset: management.ClientSet,
-		namespace: options.Namespace,
+		nodes:        nodes,
+		nodeCache:    nodes.Cache(),
+		jobs:         jobs,
+		jobCache:     jobs.Cache(),
+		recorder:     management.NewRecorder("harvester-"+promoteControllerName, "", ""),
+		clientset:    management.ClientSet,
+		namespace:    options.Namespace,
+		restartLease: rke2restart.NewForManagement(management),
 	}
 
 	nodes.OnChange(ctx, promoteControllerName, promoteController.OnNodeChanged)
@@ -140,6 +148,17 @@ func (h *PromoteHandler) OnNodeChanged(_ string, node *corev1.Node) (*corev1.Nod
 	// jobs creation call will fail.
 	if promoteNode.Kind == "" || promoteNode.APIVersion == "" {
 		h.nodes.EnqueueAfter(node.Name, time.Second*10)
+		return node, nil
+	}
+
+	// Wait while an upgrade, a settings Plan or another promotion may restart RKE2.
+	acquired, holder, err := h.restartLease.TryAcquire(rke2restart.PromoteHolder(promoteNode.Name))
+	if err != nil {
+		return nil, err
+	}
+	if !acquired {
+		logrus.Infof("Promotion of node %s waits for the RKE2 restart lease, held by %q", promoteNode.Name, holder)
+		h.nodes.EnqueueAfter(node.Name, restartLeaseRetryInterval)
 		return node, nil
 	}
 
@@ -282,17 +301,19 @@ func (h *PromoteHandler) setPromoteStart(node *corev1.Node) (*corev1.Node, error
 
 // setPromoteResult set node schedulable and update promote status if the promote is successful
 func (h *PromoteHandler) setPromoteResult(job *batchv1.Job, node *corev1.Node, status string) (*batchv1.Job, error) {
-	if node.Annotations[HarvesterPromoteStatusAnnotationKey] == status {
-		return job, nil
+	if node.Annotations[HarvesterPromoteStatusAnnotationKey] != status {
+		h.logPromoteEvent(node, status)
+		toUpdate := node.DeepCopy()
+		toUpdate.Annotations[HarvesterPromoteStatusAnnotationKey] = status
+		if status == util.PromoteStatusComplete {
+			toUpdate.Spec.Unschedulable = false
+		}
+		if _, err := h.nodes.Update(toUpdate); err != nil {
+			return job, err
+		}
 	}
-	h.logPromoteEvent(node, status)
-	toUpdate := node.DeepCopy()
-	toUpdate.Annotations[HarvesterPromoteStatusAnnotationKey] = status
-	if status == util.PromoteStatusComplete {
-		toUpdate.Spec.Unschedulable = false
-	}
-	_, err := h.nodes.Update(toUpdate)
-	return job, err
+	// The promotion has ended, so others may restart RKE2 again.
+	return job, h.restartLease.Release(rke2restart.PromoteHolder(node.Name))
 }
 
 // selectPromoteNode select the oldest ready worker node to promote
@@ -448,10 +469,9 @@ func (h *PromoteHandler) deleteJob(job *batchv1.Job, deletionPropagation metav1.
 
 func buildPromoteJob(namespace string, node *corev1.Node, promoteImage string) *batchv1.Job {
 	nodeName := node.Name
-	nodeRoleEtcd := node.Labels[HarvesterWitnessNodeLabelKey]
 	promoteParameter := ""
-	if nodeRoleEtcd == "true" {
-		promoteParameter = "rke.cattle.io/etcd-role=true"
+	if node.Labels[HarvesterWitnessNodeLabelKey] == "true" {
+		promoteParameter = promoteWitnessArg
 	}
 	hostPathDirectory := corev1.HostPathDirectory
 	job := &batchv1.Job{

@@ -33,22 +33,6 @@ resources:
   data:
     tls.crt: Cg==
     tls.key: Cg==
-- apiVersion: networking.k8s.io/v1
-  kind: Ingress
-  metadata:
-    name: rancher-expose
-    namespace: cattle-system
-  spec:
-    rules:
-    - http:
-        paths:
-        - path: /
-          pathType: Prefix
-          backend:
-            service:
-              name: rancher
-              port:
-                number: 80
 - apiVersion: management.cattle.io/v3
   kind: ManagedChart
   metadata:
@@ -190,7 +174,6 @@ resources:
         labelFilter:
           - "COS_*"
           - "HARV_*"
-      rancherEmbedded: true
       webhook:
         image:
           imagePullPolicy: "IfNotPresent"

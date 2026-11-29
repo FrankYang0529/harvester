@@ -15,6 +15,19 @@ if [[ -n "${MK_DOCKER_CLI_CONFIG:-}" ]]; then
     )
 fi
 
+# A local rancherd build to put in the ISO in place of the base OS image's (see package-harvester-os).
+rancherd_args=()
+if [[ -n "${RANCHERD_BINARY:-}" ]]; then
+    if [[ ! -f "${RANCHERD_BINARY}" ]]; then
+        echo "RANCHERD_BINARY is set to ${RANCHERD_BINARY}, which is not a file" >&2
+        exit 1
+    fi
+    rancherd_args=(
+        -v "$(cd "$(dirname "${RANCHERD_BINARY}")" && pwd)/$(basename "${RANCHERD_BINARY}"):/run/rancherd-binary:ro"
+        --env RANCHERD_BINARY=/run/rancherd-binary
+    )
+fi
+
 docker rm -f "${CONTAINER_NAME}" 2>/dev/null || true
 cleanup() { docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
@@ -25,6 +38,7 @@ docker run --privileged ${MK_DOCKER_RUN_OPTS_TTY} \
     -v /var/run/docker.sock:/var/run/docker.sock \
     -v "${MK_IMAGE_CACHE_VOLUME}:/image-caches" \
     "${docker_config_args[@]}" \
+    "${rancherd_args[@]}" \
     --env MK_REPO_ID="$MK_REPO_ID" \
     ${RKE2_IMAGE_REPO:+--env RKE2_IMAGE_REPO="$RKE2_IMAGE_REPO"} \
     ${USE_LOCAL_IMAGES:+--env USE_LOCAL_IMAGES="$USE_LOCAL_IMAGES"} \

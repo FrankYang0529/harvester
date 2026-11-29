@@ -14,10 +14,12 @@ package/harvester-webhook
 package/upgrade/upgrade-helper
 package/upgrade/addons
 package/upgrade/harvester-installer
+package/upgrade/allowed-crds.txt
 scripts/.version_env
 
 # port from installer
 .vagrant
 /package/harvester-os/iso/boot/grub2/harvester.cfg
 /package/harvester-os/harvester-release.yaml
+/package/harvester-os/files/usr/bin/rancherd
 /.backup

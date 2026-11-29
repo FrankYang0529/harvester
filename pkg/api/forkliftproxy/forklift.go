@@ -1,6 +1,7 @@
 package forkliftproxy
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	ctlcorev1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/core/v1"
 	"github.com/sirupsen/logrus"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apiserver/pkg/authentication/user"
 	authorizationv1client "k8s.io/client-go/kubernetes/typed/authorization/v1"
 
 	"github.com/harvester/harvester/pkg/config"
@@ -46,11 +48,9 @@ func (f *ForkliftProxyHandler) ServeHTTP(rw http.ResponseWriter, req *http.Reque
 	providerId := vars["providerId"]
 	object := vars["object"]
 
-	// on successful auth rancher sets the header Impersonate-Extra-Username
-	// we can use this logic to identify if user is not yet authenticated and return 401
-	extraUserName := req.Header.Get("Impersonate-Extra-Username")
-	if extraUserName == "" {
-		http.Error(rw, "Unauthorized: missing authentication headers", http.StatusUnauthorized)
+	authUser, ok := util.AuthenticatedUser(req.Context())
+	if !ok {
+		http.Error(rw, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
 	//validate object to ensure it is one of datastores, networks or vms
@@ -59,7 +59,7 @@ func (f *ForkliftProxyHandler) ServeHTTP(rw http.ResponseWriter, req *http.Reque
 		return
 	}
 
-	err := f.checkServiceAccess(req)
+	err := f.checkServiceAccess(req.Context(), authUser)
 	if err != nil {
 		logrus.Errorf("failed to verify service access with user impersonation: %v", err)
 		http.Error(rw, "error verifying access to service: "+err.Error(), http.StatusForbidden)
@@ -118,15 +118,11 @@ func GetOriginScheme(scheme string) string {
 
 // checkServiceAccess checks if the user can get the forklift-inventory service.
 // Users need get access to this service in the forklift namespace to use the proxy API.
-func (f *ForkliftProxyHandler) checkServiceAccess(req *http.Request) error {
-	userName := req.Header.Get("Impersonate-User")
-	groups := req.Header.Values("Impersonate-Extra-Groups")
-	logrus.Debugf("Impersonate-User: %s, Impersonate-Extra-Groups: %v", userName, groups)
-
-	allowed, err := util.CheckObjectAccess(req.Context(), util.ResourceAccessCheck{
+func (f *ForkliftProxyHandler) checkServiceAccess(ctx context.Context, authUser user.Info) error {
+	allowed, err := util.CheckObjectAccess(ctx, util.ResourceAccessCheck{
 		SAR:       f.sar,
-		Username:  userName,
-		Groups:    groups,
+		Username:  authUser.GetName(),
+		Groups:    authUser.GetGroups(),
 		Verb:      util.VerbGet,
 		GVR:       util.ServiceGVR,
 		Namespace: forkliftInventoryNamespace,
@@ -136,7 +132,7 @@ func (f *ForkliftProxyHandler) checkServiceAccess(req *http.Request) error {
 		return err
 	}
 	if !allowed {
-		return fmt.Errorf("user %q is not permitted to get service %s/%s", userName, forkliftInventoryNamespace, forkliftInventoryServiceName)
+		return fmt.Errorf("user %q is not permitted to get service %s/%s", authUser.GetName(), forkliftInventoryNamespace, forkliftInventoryServiceName)
 	}
 	return nil
 }

@@ -8,12 +8,12 @@ import (
 
 	"github.com/harvester/harvester/pkg/config"
 	"github.com/harvester/harvester/pkg/controller/master/addon"
+	"github.com/harvester/harvester/pkg/controller/master/authtoken"
 	"github.com/harvester/harvester/pkg/controller/master/backup"
 	"github.com/harvester/harvester/pkg/controller/master/image"
+	"github.com/harvester/harvester/pkg/controller/master/ingresscert"
 	"github.com/harvester/harvester/pkg/controller/master/keypair"
 	"github.com/harvester/harvester/pkg/controller/master/kubevirt"
-	"github.com/harvester/harvester/pkg/controller/master/machine"
-	"github.com/harvester/harvester/pkg/controller/master/mcmsettings"
 	"github.com/harvester/harvester/pkg/controller/master/migration"
 	"github.com/harvester/harvester/pkg/controller/master/node"
 	"github.com/harvester/harvester/pkg/controller/master/nodedrain"
@@ -21,6 +21,7 @@ import (
 	"github.com/harvester/harvester/pkg/controller/master/rancher"
 	"github.com/harvester/harvester/pkg/controller/master/resourcequota"
 	"github.com/harvester/harvester/pkg/controller/master/rwxnetwork"
+	"github.com/harvester/harvester/pkg/controller/master/scaleavailable"
 	"github.com/harvester/harvester/pkg/controller/master/schedulevmbackup"
 	"github.com/harvester/harvester/pkg/controller/master/setting"
 	"github.com/harvester/harvester/pkg/controller/master/storageclass"
@@ -38,28 +39,28 @@ type registerFunc func(context.Context, *config.Management, config.Options) erro
 
 var registerFuncs = []registerFunc{
 	addon.Register,
+	authtoken.Register,
 	backup.RegisterBackup,
 	backup.RegisterBackupBackingImage,
 	backup.RegisterBackupMetadata,
 	backup.RegisterBackupTarget,
 	backup.RegisterRestore,
 	image.Register,
+	ingresscert.Register,
 	keypair.Register,
 	kubevirt.Register,
-	machine.ControlPlaneRegister,
-	mcmsettings.Register,
 	migration.Register,
 	node.CPUManagerRegister,
 	node.CPUModelConfigRegister,
 	node.DownRegister,
 	node.MaintainRegister,
 	node.PromoteRegister,
-	node.RemoveRegister,
 	node.VolumeDetachRegister,
 	nodedrain.Register,
 	pvc.Register,
 	rancher.Register,
 	resourcequota.Register,
+	scaleavailable.Register,
 	schedulevmbackup.Register,
 	setting.Register,
 	storageclass.Register,

@@ -102,6 +102,7 @@ require (
 	github.com/rancher/norman v0.7.4
 	github.com/rancher/rancher v0.0.0-20240618122559-b9ec494d4f6f
 	github.com/rancher/rancher/pkg/apis v0.0.0
+	github.com/rancher/remotedialer v0.6.0-rc.1
 	github.com/rancher/steve v0.7.47
 	github.com/rancher/system-upgrade-controller/pkg/apis v0.0.0-20250306000150-b1a9781accab
 	github.com/rancher/wharfie v0.6.8
@@ -148,7 +149,6 @@ require (
 	kubevirt.io/containerized-data-importer v1.64.0
 	kubevirt.io/containerized-data-importer-api v1.64.0
 	kubevirt.io/kubevirt v1.9.0
-	sigs.k8s.io/cluster-api v1.9.5
 	sigs.k8s.io/controller-runtime v0.22.5
 	sigs.k8s.io/json v0.0.0-20250730193827-2d320260d730
 	sigs.k8s.io/kind v0.30.0
@@ -328,7 +328,6 @@ require (
 	github.com/rancher/eks-operator v1.11.5 // indirect
 	github.com/rancher/gke-operator v1.11.5 // indirect
 	github.com/rancher/kubernetes-provider-detector v0.1.6-0.20240606163014-fcae75779379 // indirect
-	github.com/rancher/remotedialer v0.6.0-rc.1 // indirect
 	github.com/rancher/rke v1.8.5 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect

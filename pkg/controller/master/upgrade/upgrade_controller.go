@@ -13,10 +13,7 @@ import (
 
 	hversion "github.com/harvester/go-common/version"
 	fleet "github.com/rancher/fleet/pkg/apis/fleet.cattle.io/v1alpha1"
-	provisioningv1 "github.com/rancher/rancher/pkg/apis/provisioning.cattle.io/v1"
-	rkev1 "github.com/rancher/rancher/pkg/apis/rke.cattle.io/v1"
 	mgmtv3 "github.com/rancher/rancher/pkg/generated/controllers/management.cattle.io/v3"
-	provisioningctrl "github.com/rancher/rancher/pkg/generated/controllers/provisioning.cattle.io/v1"
 	"github.com/rancher/wrangler/v3/pkg/condition"
 	ctlappsv1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/apps/v1"
 	v1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/batch/v1"
@@ -41,11 +38,11 @@ import (
 	"github.com/harvester/harvester/pkg/settings"
 	"github.com/harvester/harvester/pkg/upgradehelper/versionguard"
 	"github.com/harvester/harvester/pkg/util"
+	"github.com/harvester/harvester/pkg/util/rke2restart"
 )
 
 var (
 	upgradeControllerLock sync.Mutex
-	rke2DrainNodes        = true
 	manifestsToSkip       = []string{"rke2-multus.yaml"}
 )
 
@@ -62,12 +59,6 @@ const (
 	harvesterNodeLabel             = "harvesterhci.io/node"
 
 	harvesterNodePendingOSImage = "harvesterhci.io/pendingOSImage"
-
-	preDrainAnnotation  = "harvesterhci.io/pre-hook"
-	postDrainAnnotation = "harvesterhci.io/post-hook"
-
-	rke2PreDrainAnnotation  = "rke.cattle.io/pre-drain"
-	rke2PostDrainAnnotation = "rke.cattle.io/post-drain"
 
 	upgradeComponentRepo = util.HarvesterUpgradeComponentRepo
 
@@ -129,8 +120,10 @@ type upgradeHandler struct {
 	deploymentClient ctlappsv1.DeploymentClient
 	deploymentCache  ctlappsv1.DeploymentCache
 
-	clusterClient provisioningctrl.ClusterClient
-	clusterCache  provisioningctrl.ClusterCache
+	nodeUpgrader *nodeUpgrader
+	// The upgrade restarts RKE2 on every node, so it holds the RKE2 restart lease from the
+	// download of its ISO until it ends.
+	restartLease *rke2restart.Lease
 
 	lhSettingClient ctllhv1.SettingClient
 	lhSettingCache  ctllhv1.SettingCache
@@ -237,6 +230,12 @@ func (h *upgradeHandler) OnChanged(_ string, upgrade *harvesterv1.Upgrade) (*har
 		return upgrade, nil
 	}
 
+	if !rke2restart.UpgradeInProgress(upgrade) {
+		if err := h.restartLease.Release(rke2restart.UpgradeHolder(upgrade.Name)); err != nil {
+			return upgrade, err
+		}
+	}
+
 	// clean upgrade repo VMs and images if a upgrade succeeds.
 	if harvesterv1.UpgradeCompleted.IsTrue(upgrade) {
 		logrus.Infof("starting post-upgrade cleanup")
@@ -333,6 +332,16 @@ func (h *upgradeHandler) OnChanged(_ string, upgrade *harvesterv1.Upgrade) (*har
 		return h.upgradeClient.Update(latest)
 	}
 
+	// Wait while a settings Plan or a promotion may restart RKE2. Once the upgrade holds the
+	// lease, neither starts until the upgrade ends.
+	if acquired, holder, err := h.restartLease.TryAcquire(rke2restart.UpgradeHolder(upgrade.Name)); err != nil {
+		return upgrade, err
+	} else if !acquired {
+		logrus.Infof("Upgrade %s/%s waits for the RKE2 restart lease, held by %q", upgrade.Namespace, upgrade.Name, holder)
+		h.upgradeController.EnqueueAfter(upgrade.Namespace, upgrade.Name, upgradeCommonRequeueInterval)
+		return upgrade, nil
+	}
+
 	if harvesterv1.ImageReady.IsTrue(upgrade) && harvesterv1.RepoProvisioned.GetStatus(upgrade) == "" {
 		logrus.Info("Starting upgrade repo")
 		toUpdate := upgrade.DeepCopy()
@@ -408,35 +417,8 @@ func (h *upgradeHandler) OnChanged(_ string, upgrade *harvesterv1.Upgrade) (*har
 	}
 
 	if harvesterv1.SystemServicesUpgraded.IsTrue(upgrade) && harvesterv1.NodesUpgraded.GetStatus(upgrade) == "" {
-		info, err := getCachedRepoInfo(upgrade)
-		if err != nil {
-			return nil, err
-		}
-
 		toUpdate := upgrade.DeepCopy()
-		singleNodeName := upgrade.Status.SingleNode
-		if singleNodeName != "" {
-			if upgrade.Status.NodeStatuses[singleNodeName].State == nodeStateUpgradePaused {
-				if shouldPauseNodeUpgrade(upgrade, singleNodeName) {
-					logrus.Debugf("Continue pausing node-upgrade job creation for node %s", singleNodeName)
-					return upgrade, nil
-				}
-				logrus.Infof("Unpause node-upgrade job creation for node %s", singleNodeName)
-				setNodeUpgradeStatus(toUpdate, singleNodeName, nodeStateImagesPreloaded, "", "")
-				return h.upgradeClient.Update(toUpdate)
-			}
-
-			if shouldPauseNodeUpgrade(upgrade, singleNodeName) {
-				logrus.Infof("Pause node-upgrade job creation for node %s", singleNodeName)
-				setNodeUpgradeStatus(toUpdate, singleNodeName, nodeStateUpgradePaused, "AdministrativelyPaused", "Node upgrade paused as requested by the user")
-				return h.upgradeClient.Update(toUpdate)
-			}
-
-			logrus.Info("Start single node upgrade job")
-			if _, err = h.jobClient.Create(applyNodeJob(upgrade, info, singleNodeName, upgradeJobTypeSingleNodeUpgrade)); err != nil && !apierrors.IsAlreadyExists(err) {
-				return upgrade, fmt.Errorf("failed to create single-node upgrade job for node %s: %w", singleNodeName, err)
-			}
-		} else {
+		if upgrade.Status.SingleNode == "" {
 			if waiting, err := h.ensureSkipManifestPlanCompleted(upgrade, true); err != nil || waiting {
 				return upgrade, err
 			}
@@ -461,30 +443,20 @@ func (h *upgradeHandler) OnChanged(_ string, upgrade *harvesterv1.Upgrade) (*har
 			}
 
 			saveShutdownVMOnMigrationFailureToUpgradeAnnotation(toUpdate)
-
-			// Persist the in-memory annotations set above (replica-replenishment-wait-interval
-			// and reenable-descheduler-addon) before attempting upgradeKubernetes. Both are
-			// read later during cleanup; if upgradeKubernetes fails and we returned without
-			// persisting, the next reconcile would skip the save block (the live values are
-			// already mutated) and lose the original state we need to restore.
-			// shutdown-vm-on-migration-failure is persisted here too, as the pre-drain jobs
-			// created after upgradeKubernetes read it.
-			persisted, err := h.upgradeClient.Update(toUpdate)
-			if err != nil {
-				return nil, err
-			}
-			toUpdate = persisted.DeepCopy()
-
-			// go with RKE2 pre-drain/post-drain hooks
-			logrus.Infof("Start upgrading Kubernetes runtime to %s", info.Release.Kubernetes)
-			if err := h.upgradeKubernetes(info.Release.Kubernetes); err != nil {
-				return upgrade, err
-			}
 		}
 
+		logrus.Infof("Start upgrading the nodes of upgrade %s/%s", upgrade.Namespace, upgrade.Name)
 		toUpdate.Labels[upgradeStateLabel] = StateUpgradingNodes
 		harvesterv1.NodesUpgraded.CreateUnknownIfNotExists(toUpdate)
 		return h.upgradeClient.Update(toUpdate)
+	}
+
+	if harvesterv1.NodesUpgraded.IsUnknown(upgrade) {
+		synced, err := h.nodeUpgrader.sync(upgrade)
+		if err != nil {
+			return upgrade, err
+		}
+		upgrade = synced
 	}
 
 	if harvesterv1.UpgradeCompleted.IsUnknown(upgrade) {
@@ -505,6 +477,10 @@ func (h *upgradeHandler) OnRemove(_ string, upgrade *harvesterv1.Upgrade) (*harv
 		if waiting, err := h.ensureSkipManifestPlanCompleted(upgrade, false); err != nil || waiting {
 			return upgrade, err
 		}
+	}
+
+	if err := h.restartLease.Release(rke2restart.UpgradeHolder(upgrade.Name)); err != nil {
+		return upgrade, err
 	}
 
 	logrus.Debugf("Deleting upgrade %s", upgrade.Name)
@@ -558,27 +534,6 @@ func (h *upgradeHandler) cleanup(upgrade *harvesterv1.Upgrade, cleanJobs bool) (
 	repo := NewUpgradeRepo(h.ctx, upgrade, h)
 	if err := repo.Cleanup(); err != nil {
 		return nil, err
-	}
-
-	// remove rkeConfig in fleet-local/local cluster
-	cluster, err := h.clusterCache.Get(util.FleetLocalNamespaceName, util.LocalClusterName)
-	if err != nil {
-		return nil, err
-	}
-	clusterToUpdate := cluster.DeepCopy()
-	provisionGeneration := clusterToUpdate.Spec.RKEConfig.ProvisionGeneration
-	clusterToUpdate.Spec.RKEConfig = &provisioningv1.RKEConfig{
-		RKEClusterSpecCommon: rkev1.RKEClusterSpecCommon{
-			ProvisionGeneration: provisionGeneration,
-			Registries:          clusterToUpdate.Spec.RKEConfig.Registries,
-		},
-	}
-	logrus.Infof("Reset RKEConfig and set provisionGeneration to %d", provisionGeneration)
-	if !reflect.DeepEqual(clusterToUpdate, cluster) {
-		logrus.Info("Update cluster fleet-local/local")
-		if _, err := h.clusterClient.Update(clusterToUpdate); err != nil {
-			return nil, err
-		}
 	}
 
 	// SUC plans are in other namespaces, we need to delete them manually.
@@ -747,71 +702,6 @@ func (h *upgradeHandler) resetLatestUpgradeLabel(latestUpgradeName string) error
 		}
 	}
 	return nil
-}
-
-func (h *upgradeHandler) upgradeKubernetes(kubernetesVersion string) error {
-	cluster, err := h.clusterCache.Get("fleet-local", "local")
-	if err != nil {
-		return fmt.Errorf("failed to get fleet-local/local cluster from cache: %w", err)
-	}
-
-	toUpdate := cluster.DeepCopy()
-	toUpdate.Spec.KubernetesVersion = kubernetesVersion
-
-	if toUpdate.Spec.RKEConfig == nil {
-		toUpdate.Spec.RKEConfig = &provisioningv1.RKEConfig{}
-	}
-
-	toUpdate.Spec.RKEConfig.ProvisionGeneration++
-	toUpdate.Spec.RKEConfig.UpgradeStrategy.ControlPlaneConcurrency = "1"
-	toUpdate.Spec.RKEConfig.UpgradeStrategy.WorkerConcurrency = "1"
-	toUpdate.Spec.RKEConfig.UpgradeStrategy.ControlPlaneDrainOptions.DeleteEmptyDirData = rke2DrainNodes
-	toUpdate.Spec.RKEConfig.UpgradeStrategy.ControlPlaneDrainOptions.Enabled = rke2DrainNodes
-	toUpdate.Spec.RKEConfig.UpgradeStrategy.ControlPlaneDrainOptions.Force = rke2DrainNodes
-	toUpdate.Spec.RKEConfig.UpgradeStrategy.ControlPlaneDrainOptions.IgnoreDaemonSets = &rke2DrainNodes
-	toUpdate.Spec.RKEConfig.UpgradeStrategy.WorkerDrainOptions.DeleteEmptyDirData = rke2DrainNodes
-	toUpdate.Spec.RKEConfig.UpgradeStrategy.WorkerDrainOptions.Enabled = rke2DrainNodes
-	toUpdate.Spec.RKEConfig.UpgradeStrategy.WorkerDrainOptions.Force = rke2DrainNodes
-	toUpdate.Spec.RKEConfig.UpgradeStrategy.WorkerDrainOptions.IgnoreDaemonSets = &rke2DrainNodes
-
-	updateDrainHooks(&toUpdate.Spec.RKEConfig.UpgradeStrategy.ControlPlaneDrainOptions.PreDrainHooks, preDrainAnnotation)
-	updateDrainHooks(&toUpdate.Spec.RKEConfig.UpgradeStrategy.ControlPlaneDrainOptions.PostDrainHooks, postDrainAnnotation)
-	updateDrainHooks(&toUpdate.Spec.RKEConfig.UpgradeStrategy.WorkerDrainOptions.PreDrainHooks, preDrainAnnotation)
-	updateDrainHooks(&toUpdate.Spec.RKEConfig.UpgradeStrategy.WorkerDrainOptions.PostDrainHooks, postDrainAnnotation)
-
-	if _, err := h.clusterClient.Update(toUpdate); err != nil {
-		return fmt.Errorf("failed to update fleet-local/local cluster to kubernetes version %s: %w", kubernetesVersion, err)
-	}
-	return nil
-}
-
-func updateDrainHooks(hooks *[]rkev1.DrainHook, annotation string) {
-	for _, hook := range *hooks {
-		if hook.Annotation == annotation {
-			return
-		}
-	}
-
-	*hooks = append(*hooks, rkev1.DrainHook{
-		Annotation: annotation,
-	})
-}
-
-func ensureSingleUpgrade(namespace string, upgradeCache ctlharvesterv1.UpgradeCache) (*harvesterv1.Upgrade, error) {
-	sets := labels.Set{
-		harvesterLatestUpgradeLabel: "true",
-	}
-
-	onGoingUpgrades, err := upgradeCache.List(namespace, sets.AsSelector())
-	if err != nil {
-		return nil, err
-	}
-
-	if len(onGoingUpgrades) != 1 {
-		return nil, fmt.Errorf("there are %d on-going upgrades", len(onGoingUpgrades))
-	}
-
-	return onGoingUpgrades[0], nil
 }
 
 func getCachedRepoInfo(upgrade *harvesterv1.Upgrade) (*repoinfo.RepoInfo, error) {

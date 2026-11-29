@@ -6,6 +6,13 @@ source $SCRIPT_DIR/lib.sh
 UPGRADE_TMP_DIR=$HOST_DIR/usr/local/upgrade_tmp
 STATE_DIR=$HOST_DIR/run/initramfs/cos-state
 MAX_PODS=200
+# The ISO install and the prepare step put the system-agent-installer-rke2 image here.
+RKE2_INSTALLER_IMAGES_DIR=$HOST_DIR/var/lib/rancher/agent/images
+# COS_PERSISTENT is mounted on /usr/local, so the installer's run.sh installed RKE2 under
+# /opt/rke2 and moved its units to /etc/systemd/system.
+RKE2_INSTALL_PREFIX=/opt/rke2
+# run.sh keeps the RKE2 and proxy environment in this file and adds it to the unit it starts.
+RKE2_SA_ENV_FILE=/var/lib/rancher/rke2/system-agent-installer/rke2-sa.env
 
 cleanup_incomplete_state_file() {
   STATE_FILE=${STATE_DIR}/state.yaml
@@ -305,10 +312,6 @@ wait_evacuation_pdb_gone()
   done
 }
 
-recover_rancher_system_agent() {
-  chroot "$HOST_DIR" /bin/bash -c "rm -rf /run/systemd/system/rancher-system-agent.service.d && systemctl daemon-reload && systemctl restart rancher-system-agent.service"
-}
-
 wait_longhorn_engines() {
   local node_count=$(kubectl get nodes --selector=harvesterhci.io/managed=true,node-role.harvesterhci.io/witness!=true -o json | jq -r '.items | length')
 
@@ -366,8 +369,6 @@ wait_longhorn_engines() {
 }
 
 command_pre_drain() {
-  recover_rancher_system_agent
-
   wait_longhorn_engines
 
   # Shut down non-live migratable VMs
@@ -393,22 +394,160 @@ get_node_rke2_version() {
   kubectl get node $HARVESTER_UPGRADE_NODE_NAME -o yaml | yq -e e '.status.nodeInfo.kubeletVersion' -
 }
 
+# RKE2 doesn't show '-rcX' in nodeInfo, so we remove '-rcX' in $REPO_RKE2_VERSION.
+# Warning: we can't upgrade from a '-rcX' to another in the same minor version like v1.22.12-rc1+rke2r1 to v1.22.12-rc2+rke2r1.
+repo_rke2_version_without_rc() {
+  echo -n $REPO_RKE2_VERSION | sed 's/-rc[[:digit:]]*//g'
+}
+
+# Install $REPO_RKE2_VERSION from the preloaded system-agent-installer-rke2 image and restart
+# RKE2 once, as the image's run.sh did when CAPR ran it through rancher-system-agent.
 upgrade_rke2() {
-  patch_file=$(mktemp -p $UPGRADE_TMP_DIR)
+  if [ "$(get_node_rke2_version)" = "$(repo_rke2_version_without_rc)" ]; then
+    echo "Node $HARVESTER_UPGRADE_NODE_NAME already runs RKE2 $REPO_RKE2_VERSION."
+    return
+  fi
 
-cat > $patch_file <<EOF
-spec:
-  kubernetesVersion: $REPO_RKE2_VERSION
-  rkeConfig: {}
-EOF
+  # A re-run of this Job must not restart RKE2 again while the restarted kubelet catches up.
+  local stamp="$HARVESTER_UPGRADE_NAME $REPO_RKE2_VERSION"
+  local stamp_file="$UPGRADE_TMP_DIR/rke2-upgrade-stamp"
+  if [ -f "$stamp_file" ] && [ "$(cat "$stamp_file")" = "$stamp" ]; then
+    echo "RKE2 $REPO_RKE2_VERSION is already installed and restarted."
+    return
+  fi
 
-  kubectl patch clusters.provisioning.cattle.io local -n fleet-local --patch-file $patch_file --type merge
+  local service
+  if chroot "$HOST_DIR" systemctl is-active --quiet rke2-server; then
+    service=rke2-server
+  elif chroot "$HOST_DIR" systemctl is-active --quiet rke2-agent; then
+    service=rke2-agent
+  else
+    echo "[ERROR] Neither rke2-server nor rke2-agent is active."
+    exit 1
+  fi
+
+  if [ ! -x "$HOST_DIR$RKE2_INSTALL_PREFIX/bin/rke2" ]; then
+    echo "[ERROR] RKE2 is not installed under $RKE2_INSTALL_PREFIX."
+    exit 1
+  fi
+
+  local tag=${REPO_RKE2_VERSION//+/-}
+  local image
+  image=$(grep -h "/system-agent-installer-rke2:${tag}\$" "$RKE2_INSTALLER_IMAGES_DIR"/*.txt 2>/dev/null | head -n 1)
+  if [ -z "$image" ]; then
+    echo "[ERROR] No system-agent-installer-rke2:$tag image is listed in $RKE2_INSTALLER_IMAGES_DIR."
+    exit 1
+  fi
+
+  local installer_dir="$UPGRADE_TMP_DIR/rke2-installer"
+  rm -rf "$installer_dir"
+  mkdir -p "$installer_dir"
+  wharfie --images-dir "$RKE2_INSTALLER_IMAGES_DIR" "$image" "$installer_dir"
+
+  # The environment that run.sh gives install.sh. INSTALL_RKE2_EXEC=agent is what CAPR set for workers.
+  local install_env=(
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    "RKE2_DATA_DIR=/var/lib/rancher/rke2"
+    "INSTALL_RKE2_ARTIFACT_PATH=${installer_dir#"$HOST_DIR"}"
+    "INSTALL_RKE2_TAR_PREFIX=$RKE2_INSTALL_PREFIX"
+  )
+  if [ "$service" = "rke2-agent" ]; then
+    install_env+=("INSTALL_RKE2_EXEC=agent")
+  fi
+  chroot "$HOST_DIR" env -i "${install_env[@]}" sh "${installer_dir#"$HOST_DIR"}/installer.sh"
+
+  # install.sh rewrites the units, which drops the line run.sh added for the proxy environment.
+  local unit_file="$HOST_DIR/etc/systemd/system/$service.service"
+  if [ -f "$HOST_DIR$RKE2_SA_ENV_FILE" ] && ! grep -qxF "EnvironmentFile=-$RKE2_SA_ENV_FILE" "$unit_file"; then
+    echo "EnvironmentFile=-$RKE2_SA_ENV_FILE" >> "$unit_file"
+  fi
+
+  chroot "$HOST_DIR" systemctl daemon-reload
+  chroot "$HOST_DIR" systemctl --no-block restart "$service"
+  echo "$stamp" > "$stamp_file"
+  rm -rf "$installer_dir"
+}
+
+# handover_rke2_node_config moves what CAPR wrote for RKE2 on this node into files that Harvester
+# owns. It runs before upgrade_rke2, so the node's one RKE2 restart applies them:
+#   - 50-rancher.yaml becomes 50-harvester-node.yaml. upgrade-helper convert-rke2-config proves
+#     that RKE2's merged arguments change only in the server URL and CAPR's node labels, and else
+#     fails and keeps the file.
+#   - The proxy of rke2-sa.env moves to /etc/default/rke2-server and rke2-agent (handover_rke2_proxy).
+# A node that CAPR never provisioned has neither file, and nothing changes.
+handover_rke2_node_config() {
+  local vip
+  if [ -f "$HOST_DIR/etc/rancher/rke2/config.yaml.d/50-rancher.yaml" ]; then
+    vip=$(kubectl get configmap vip -n harvester-system -o "jsonpath={.data.ip}")
+    if [ -z "$vip" ]; then
+      echo "[ERROR] ConfigMap harvester-system/vip has no VIP."
+      exit 1
+    fi
+    upgrade-helper convert-rke2-config --config-dir "$HOST_DIR/etc/rancher/rke2/config.yaml.d" --vip "$vip"
+  fi
+  handover_rke2_proxy
+}
+
+# handover_rke2_proxy writes the proxy of rke2-sa.env to /etc/default/rke2-server and rke2-agent,
+# which the units read natively, in the format of the sync-rke2-proxy Plan: HTTP_PROXY and
+# HTTPS_PROXY when set, and NO_PROXY only with one of them. Other lines of those files stay. Then it
+# drops the units' reference to rke2-sa.env, which is read after /etc/default/%N and would override
+# a later proxy change, and the file, which upgrade_rke2 would add back to the unit.
+handover_rke2_proxy() {
+  local env_file=$HOST_DIR$RKE2_SA_ENV_FILE line name http="" https="" no="" lower="" unit file content reload=false
+  if [ -f "$env_file" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      case $line in
+      HTTP_PROXY=*) http=${line#*=} ;;
+      HTTPS_PROXY=*) https=${line#*=} ;;
+      NO_PROXY=*) no=${line#*=} ;;
+      http_proxy=* | https_proxy=* | no_proxy=*) lower+=" ${line%%=*}" ;;
+      # The default data dir, which CAPR passed to the installer.
+      RKE2_DATA_DIR=/var/lib/rancher/rke2 | "") ;;
+      *)
+        echo "[ERROR] $RKE2_SA_ENV_FILE sets ${line%%=*}, which has no place outside it, so it stays."
+        exit 1
+        ;;
+      esac
+    done <"$env_file"
+    # Go programs read the upper-case variable first, so a lower-case one matters only alone.
+    for name in $lower; do
+      if [ -z "$(eval "echo \${${name%_proxy}}")" ] && [ "$name" != no_proxy ]; then
+        echo "[ERROR] $RKE2_SA_ENV_FILE sets only $name, so it stays."
+        exit 1
+      fi
+    done
+    for unit in rke2-server rke2-agent; do
+      file=$HOST_DIR/etc/default/$unit
+      content=$(
+        [ ! -f "$file" ] || grep -vE '^(HTTP_PROXY|HTTPS_PROXY|NO_PROXY)=' "$file" || true
+        [ -z "$http" ] || echo "HTTP_PROXY=$http"
+        [ -z "$https" ] || echo "HTTPS_PROXY=$https"
+        [ -z "$http$https" ] || [ -z "$no" ] || echo "NO_PROXY=$no"
+      )
+      if [ -f "$file" ] || [ -n "$content" ]; then
+        mkdir -p "$(dirname "$file")"
+        (umask 077 && printf '%s\n' "$content" | sed '/^$/d' >"$file.harvester-tmp")
+        mv "$file.harvester-tmp" "$file"
+      fi
+    done
+  fi
+  for unit in rke2-server rke2-agent; do
+    file=$HOST_DIR/etc/systemd/system/$unit.service
+    if [ -f "$file" ] && grep -qxF "EnvironmentFile=-$RKE2_SA_ENV_FILE" "$file"; then
+      grep -vxF "EnvironmentFile=-$RKE2_SA_ENV_FILE" "$file" >"$file.harvester-tmp" || true
+      mv "$file.harvester-tmp" "$file"
+      reload=true
+    fi
+  done
+  rm -f "$env_file"
+  if [ "$reload" = true ]; then
+    chroot "$HOST_DIR" systemctl daemon-reload
+  fi
 }
 
 wait_rke2_upgrade() {
-  # RKE2 doesn't show '-rcX' in nodeInfo, so we remove '-rcX' in $REPO_RKE2_VERSION.
-  # Warning: we can't upgrade from a '-rcX' to another in the same minor version like v1.22.12-rc1+rke2r1 to v1.22.12-rc2+rke2r1.
-  REPO_RKE2_VERSION_WITHOUT_RC=$(echo -n $REPO_RKE2_VERSION | sed 's/-rc[[:digit:]]*//g')
+  REPO_RKE2_VERSION_WITHOUT_RC=$(repo_rke2_version_without_rc)
   until [ "$(get_node_rke2_version)" = "$REPO_RKE2_VERSION_WITHOUT_RC" ]
   do
     echo "Waiting for RKE2 to be upgraded..."
@@ -903,14 +1042,16 @@ command_post_drain() {
   wait_repo
   detect_repo
 
+  handover_rke2_node_config
+  download_image_archives_from_repo "agent" "$RKE2_INSTALLER_IMAGES_DIR"
+  upgrade_rke2
+
   # update max-pods to 200
   set_max_pods
   set_reserved_resource
   set_rke2_device_permissions
   set_oem_cleanup_kubelet
   set_oem_ipv6_sysctl
-  # A post-drain signal from Rancher doesn't mean RKE2 agent/server is already patched and restarted
-  # Let's wait until the RKE2 settled.
   wait_rke2_upgrade
   clean_rke2_archives
 
@@ -925,8 +1066,6 @@ command_post_drain() {
 
 command_single_node_upgrade() {
   echo "Upgrade single node"
-
-  recover_rancher_system_agent
 
   wait_repo
   detect_repo
@@ -956,6 +1095,8 @@ command_single_node_upgrade() {
   # switch ingress
   switch_ingress
   # Upgarde RKE2
+  handover_rke2_node_config
+  download_image_archives_from_repo "agent" "$RKE2_INSTALLER_IMAGES_DIR"
   upgrade_rke2
 
   wait_rke2_upgrade

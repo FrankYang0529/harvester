@@ -11,7 +11,6 @@ source "${SCRIPTS_DIR}/lib/addon"
 source "${SCRIPTS_DIR}/lib/harvester-image-list"
 
 source ${SCRIPTS_DIR}/version
-source ${SCRIPTS_DIR}/version-rancher
 source ${SCRIPTS_DIR}/version-rke2
 
 RKE2_VERSION_NORMALIZED=$(echo "${RKE2_VERSION}" | tr '+' '-')
@@ -41,7 +40,7 @@ prepare_rancherd_bundle() {
 
     local expanded_list
     expanded_list=$(mktemp)
-    sed "s,\$RKE2_VERSION,${RKE2_VERSION_NORMALIZED},g; s,\$RANCHER_VERSION,${RANCHER_VERSION},g" \
+    sed "s,\$RKE2_VERSION,${RKE2_VERSION_NORMALIZED},g" \
         "${SCRIPTS_DIR}/images/rancherd-bootstrap-images.txt" > "${expanded_list}"
     render_image_list "${expanded_list}" "${RANCHER_IMAGE_REGISTRY}" "${list_file}"
     rm -f "${expanded_list}"
@@ -54,9 +53,9 @@ prepare_rancherd_bundle() {
 }
 
 prepare_rancher_bundle() {
-    echo "Preparing Rancher images..."
-    local list_file="${BUNDLE_DIR}/harvester/images-lists/rancher-images-${RANCHER_VERSION}.txt"
-    local archive="${BUNDLE_DIR}/harvester/images/rancher-images-${RANCHER_VERSION}.tar.zst"
+    echo "Preparing fleet, system-upgrade-controller and kubectl images..."
+    local list_file="${BUNDLE_DIR}/harvester/images-lists/rancher-images-${VERSION}.txt"
+    local archive="${BUNDLE_DIR}/harvester/images/rancher-images-${VERSION}.tar.zst"
 
     render_image_list "${SCRIPTS_DIR}/images/rancher-images.txt" "${RANCHER_IMAGE_REGISTRY}" "${list_file}"
 

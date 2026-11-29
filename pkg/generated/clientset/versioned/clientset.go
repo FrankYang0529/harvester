@@ -24,9 +24,7 @@ import (
 
 	appsv1 "github.com/harvester/harvester/pkg/generated/clientset/versioned/typed/apps/v1"
 	batchv1 "github.com/harvester/harvester/pkg/generated/clientset/versioned/typed/batch/v1"
-	catalogv1 "github.com/harvester/harvester/pkg/generated/clientset/versioned/typed/catalog.cattle.io/v1"
 	cdiv1beta1 "github.com/harvester/harvester/pkg/generated/clientset/versioned/typed/cdi.kubevirt.io/v1beta1"
-	clusterv1beta1 "github.com/harvester/harvester/pkg/generated/clientset/versioned/typed/cluster.x-k8s.io/v1beta1"
 	discoveryv1 "github.com/harvester/harvester/pkg/generated/clientset/versioned/typed/discovery.k8s.io/v1"
 	harvesterhciv1beta1 "github.com/harvester/harvester/pkg/generated/clientset/versioned/typed/harvesterhci.io/v1beta1"
 	k8scnicncfiov1 "github.com/harvester/harvester/pkg/generated/clientset/versioned/typed/k8s.cni.cncf.io/v1"
@@ -38,7 +36,6 @@ import (
 	monitoringv1 "github.com/harvester/harvester/pkg/generated/clientset/versioned/typed/monitoring.coreos.com/v1"
 	networkv1beta1 "github.com/harvester/harvester/pkg/generated/clientset/versioned/typed/network.harvesterhci.io/v1beta1"
 	networkingv1 "github.com/harvester/harvester/pkg/generated/clientset/versioned/typed/networking.k8s.io/v1"
-	provisioningv1 "github.com/harvester/harvester/pkg/generated/clientset/versioned/typed/provisioning.cattle.io/v1"
 	snapshotv1 "github.com/harvester/harvester/pkg/generated/clientset/versioned/typed/snapshot.storage.k8s.io/v1"
 	storagev1 "github.com/harvester/harvester/pkg/generated/clientset/versioned/typed/storage.k8s.io/v1"
 	upgradev1 "github.com/harvester/harvester/pkg/generated/clientset/versioned/typed/upgrade.cattle.io/v1"
@@ -55,9 +52,7 @@ type Interface interface {
 	CoreV1() corev1.CoreV1Interface
 	AppsV1() appsv1.AppsV1Interface
 	BatchV1() batchv1.BatchV1Interface
-	CatalogV1() catalogv1.CatalogV1Interface
 	CdiV1beta1() cdiv1beta1.CdiV1beta1Interface
-	ClusterV1beta1() clusterv1beta1.ClusterV1beta1Interface
 	DiscoveryV1() discoveryv1.DiscoveryV1Interface
 	HarvesterhciV1beta1() harvesterhciv1beta1.HarvesterhciV1beta1Interface
 	K8sCniCncfIoV1() k8scnicncfiov1.K8sCniCncfIoV1Interface
@@ -69,7 +64,6 @@ type Interface interface {
 	MonitoringV1() monitoringv1.MonitoringV1Interface
 	NetworkV1beta1() networkv1beta1.NetworkV1beta1Interface
 	NetworkingV1() networkingv1.NetworkingV1Interface
-	ProvisioningV1() provisioningv1.ProvisioningV1Interface
 	SnapshotV1() snapshotv1.SnapshotV1Interface
 	StorageV1() storagev1.StorageV1Interface
 	UpgradeV1() upgradev1.UpgradeV1Interface
@@ -83,9 +77,7 @@ type Clientset struct {
 	coreV1              *corev1.CoreV1Client
 	appsV1              *appsv1.AppsV1Client
 	batchV1             *batchv1.BatchV1Client
-	catalogV1           *catalogv1.CatalogV1Client
 	cdiV1beta1          *cdiv1beta1.CdiV1beta1Client
-	clusterV1beta1      *clusterv1beta1.ClusterV1beta1Client
 	discoveryV1         *discoveryv1.DiscoveryV1Client
 	harvesterhciV1beta1 *harvesterhciv1beta1.HarvesterhciV1beta1Client
 	k8sCniCncfIoV1      *k8scnicncfiov1.K8sCniCncfIoV1Client
@@ -97,7 +89,6 @@ type Clientset struct {
 	monitoringV1        *monitoringv1.MonitoringV1Client
 	networkV1beta1      *networkv1beta1.NetworkV1beta1Client
 	networkingV1        *networkingv1.NetworkingV1Client
-	provisioningV1      *provisioningv1.ProvisioningV1Client
 	snapshotV1          *snapshotv1.SnapshotV1Client
 	storageV1           *storagev1.StorageV1Client
 	upgradeV1           *upgradev1.UpgradeV1Client
@@ -120,19 +111,9 @@ func (c *Clientset) BatchV1() batchv1.BatchV1Interface {
 	return c.batchV1
 }
 
-// CatalogV1 retrieves the CatalogV1Client
-func (c *Clientset) CatalogV1() catalogv1.CatalogV1Interface {
-	return c.catalogV1
-}
-
 // CdiV1beta1 retrieves the CdiV1beta1Client
 func (c *Clientset) CdiV1beta1() cdiv1beta1.CdiV1beta1Interface {
 	return c.cdiV1beta1
-}
-
-// ClusterV1beta1 retrieves the ClusterV1beta1Client
-func (c *Clientset) ClusterV1beta1() clusterv1beta1.ClusterV1beta1Interface {
-	return c.clusterV1beta1
 }
 
 // DiscoveryV1 retrieves the DiscoveryV1Client
@@ -188,11 +169,6 @@ func (c *Clientset) NetworkV1beta1() networkv1beta1.NetworkV1beta1Interface {
 // NetworkingV1 retrieves the NetworkingV1Client
 func (c *Clientset) NetworkingV1() networkingv1.NetworkingV1Interface {
 	return c.networkingV1
-}
-
-// ProvisioningV1 retrieves the ProvisioningV1Client
-func (c *Clientset) ProvisioningV1() provisioningv1.ProvisioningV1Interface {
-	return c.provisioningV1
 }
 
 // SnapshotV1 retrieves the SnapshotV1Client
@@ -276,15 +252,7 @@ func NewForConfigAndClient(c *rest.Config, httpClient *http.Client) (*Clientset,
 	if err != nil {
 		return nil, err
 	}
-	cs.catalogV1, err = catalogv1.NewForConfigAndClient(&configShallowCopy, httpClient)
-	if err != nil {
-		return nil, err
-	}
 	cs.cdiV1beta1, err = cdiv1beta1.NewForConfigAndClient(&configShallowCopy, httpClient)
-	if err != nil {
-		return nil, err
-	}
-	cs.clusterV1beta1, err = clusterv1beta1.NewForConfigAndClient(&configShallowCopy, httpClient)
 	if err != nil {
 		return nil, err
 	}
@@ -332,10 +300,6 @@ func NewForConfigAndClient(c *rest.Config, httpClient *http.Client) (*Clientset,
 	if err != nil {
 		return nil, err
 	}
-	cs.provisioningV1, err = provisioningv1.NewForConfigAndClient(&configShallowCopy, httpClient)
-	if err != nil {
-		return nil, err
-	}
 	cs.snapshotV1, err = snapshotv1.NewForConfigAndClient(&configShallowCopy, httpClient)
 	if err != nil {
 		return nil, err
@@ -380,9 +344,7 @@ func New(c rest.Interface) *Clientset {
 	cs.coreV1 = corev1.New(c)
 	cs.appsV1 = appsv1.New(c)
 	cs.batchV1 = batchv1.New(c)
-	cs.catalogV1 = catalogv1.New(c)
 	cs.cdiV1beta1 = cdiv1beta1.New(c)
-	cs.clusterV1beta1 = clusterv1beta1.New(c)
 	cs.discoveryV1 = discoveryv1.New(c)
 	cs.harvesterhciV1beta1 = harvesterhciv1beta1.New(c)
 	cs.k8sCniCncfIoV1 = k8scnicncfiov1.New(c)
@@ -394,7 +356,6 @@ func New(c rest.Interface) *Clientset {
 	cs.monitoringV1 = monitoringv1.New(c)
 	cs.networkV1beta1 = networkv1beta1.New(c)
 	cs.networkingV1 = networkingv1.New(c)
-	cs.provisioningV1 = provisioningv1.New(c)
 	cs.snapshotV1 = snapshotv1.New(c)
 	cs.storageV1 = storagev1.New(c)
 	cs.upgradeV1 = upgradev1.New(c)

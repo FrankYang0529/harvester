@@ -1,13 +1,22 @@
 package cluster
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"runtime"
 	"testing"
 
+	"github.com/gorilla/mux"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apiserver/pkg/authentication/user"
+	"k8s.io/apiserver/pkg/endpoints/request"
 	kubevirtv1 "kubevirt.io/api/core/v1"
+
+	harvesterServer "github.com/harvester/harvester/pkg/server/http"
 )
 
 var (
@@ -115,4 +124,44 @@ func Test_calculateAllocation(t *testing.T) {
 	assert.Equal(nodeDeviceAvailability["nvidia.com/GRID_A100-20C"], *resource.NewQuantity(1, resource.DecimalSI), "expect to find 1 A100-20C device")
 	assert.Equal(nodeDeviceAvailability["nvidia.com/GRID_A100-10C"], *resource.NewQuantity(3, resource.DecimalSI), "expect to find 3 A100-10C device")
 	assert.Equal(nodeDeviceAvailability["intel.com/X540_ETHERNET_CONTROLLER_VIRTUAL_FUNCTION"], *resource.NewQuantity(30, resource.DecimalSI), "expect to find 30 X540_ETHERNET_CONTROLLER_VIRTUAL_FUNCTION VF's")
+}
+
+func TestHandlerRequiresAuthenticatedUser(t *testing.T) {
+	unauthenticated := &user.DefaultInfo{Name: user.AllUnauthenticated, Groups: []string{user.AllUnauthenticated}}
+	admin := &user.DefaultInfo{Name: "user-abcde", Groups: []string{user.AllAuthenticated}}
+
+	tests := []struct {
+		name       string
+		user       user.Info
+		forge      bool
+		wantStatus int
+	}{
+		{name: "no user", wantStatus: http.StatusUnauthorized},
+		{name: "unauthenticated user", user: unauthenticated, wantStatus: http.StatusUnauthorized},
+		{name: "forged impersonation headers without credentials", user: unauthenticated, forge: true, wantStatus: http.StatusUnauthorized},
+		{name: "authenticated user", user: admin, wantStatus: http.StatusOK},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/v1/harvester/cluster/local?link=machineTypes", nil)
+			req = mux.SetURLVars(req, map[string]string{"link": machineTypes})
+			if tt.forge {
+				req.Header.Set("Impersonate-User", "admin")
+				req.Header.Set("Impersonate-Extra-Username", "admin")
+			}
+			if tt.user != nil {
+				req = req.WithContext(request.WithUser(req.Context(), tt.user))
+			}
+			rec := httptest.NewRecorder()
+
+			harvesterServer.NewHandler(Handler{}).ServeHTTP(rec, req)
+
+			assert.Equal(t, tt.wantStatus, rec.Code)
+			if tt.wantStatus == http.StatusOK {
+				wantType := map[string]string{"amd64": "q35", "arm64": "virt"}[runtime.GOARCH]
+				assert.Contains(t, rec.Body.String(), wantType)
+			}
+		})
+	}
 }

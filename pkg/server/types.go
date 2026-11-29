@@ -16,7 +16,6 @@ import (
 	"github.com/rancher/dynamiclistener/server"
 	"github.com/rancher/lasso/pkg/controller"
 	"github.com/rancher/steve/pkg/accesscontrol"
-	"github.com/rancher/steve/pkg/aggregation"
 	steveauth "github.com/rancher/steve/pkg/auth"
 	steveserver "github.com/rancher/steve/pkg/server"
 	"github.com/rancher/wrangler/v3/pkg/generic"
@@ -30,12 +29,14 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/harvester/harvester/pkg/api"
+	"github.com/harvester/harvester/pkg/auth"
 	"github.com/harvester/harvester/pkg/config"
 	"github.com/harvester/harvester/pkg/controller/admission"
 	"github.com/harvester/harvester/pkg/controller/global"
 	"github.com/harvester/harvester/pkg/controller/master"
 	"github.com/harvester/harvester/pkg/data"
 	"github.com/harvester/harvester/pkg/indexeres"
+	"github.com/harvester/harvester/pkg/server/aggregation"
 	"github.com/harvester/harvester/pkg/server/customizers"
 	"github.com/harvester/harvester/pkg/server/ui"
 )
@@ -183,7 +184,6 @@ func (s *HarvesterServer) ListenAndServe(listenerCfg *dynamiclistener.Config, op
 	}
 
 	s.steve.StartAggregation(s.Context)
-	s.startAggregation(opts)
 
 	if err := server.ListenAndServe(s.Context, opts.HTTPSListenPort, opts.HTTPListenPort, s.Handler, listenOpts); err != nil {
 		return err
@@ -233,7 +233,10 @@ func (s *HarvesterServer) generateSteveServer(options config.Options) error {
 		return err
 	}
 
-	router, err := NewRouter(scaled, s.RESTConfig, options)
+	secrets := scaled.CoreFactory.Core().V1().Secret()
+	authManager := auth.NewManager(options.Namespace, secrets, secrets.Cache())
+
+	router, err := NewRouter(scaled, s.RESTConfig, options, authManager)
 	if err != nil {
 		return err
 	}
@@ -259,8 +262,7 @@ func (s *HarvesterServer) generateSteveServer(options config.Options) error {
 	s.steve.APIServer.Parser = dynamicURLBuilderParse
 	apiroot.Register(s.steve.BaseSchemas, []string{"v1", "v1/harvester"}, "proxy:/apis")
 
-	authMiddleware := steveauth.ToMiddleware(steveauth.AuthenticatorFunc(steveauth.AlwaysAdmin))
-	s.Handler = authMiddleware(s.steve)
+	s.Handler = authManager.Middleware(s.steve)
 
 	s.startHooks = []StartHook{
 		indexeres.Setup,
@@ -275,6 +277,10 @@ func (s *HarvesterServer) generateSteveServer(options config.Options) error {
 
 	// add custom templates if needed
 	s.steve.SchemaFactory.AddTemplate(customizers.VMCustomizerTemplate)
+	// The aggregation client registers before the controllers start. A Service or
+	// EndpointSlice controller registered later never starts on a pod that is not the
+	// leader.
+	s.startAggregation(options)
 	return s.start(options)
 }
 
@@ -299,8 +305,11 @@ func (s *HarvesterServer) start(options config.Options) error {
 }
 
 func (s *HarvesterServer) startAggregation(options config.Options) {
+	management := s.Scaled().Management
 	aggregation.Watch(s.Context,
-		s.Scaled().Management.CoreFactory.Core().V1().Secret(),
+		management.CoreFactory.Core().V1().Secret(),
+		management.CoreFactory.Core().V1().Service(),
+		management.DiscoveryFactory.Discovery().V1().EndpointSlice(),
 		options.Namespace,
 		data.AggregationSecretName,
 		s.steve)

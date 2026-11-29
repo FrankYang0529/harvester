@@ -1,0 +1,74 @@
+{
+  "metadata": {
+    "name": "mcc-demo",
+    "namespace": "fleet-local"
+  },
+  "spec": {
+    "defaultNamespace": "demo-system",
+    "helm": {
+      "releaseName": "demo",
+      "version": "0.1.0",
+      "timeoutSeconds": 600,
+      "values": {
+        "message": "from-managedchart",
+        "replicas": 2
+      },
+      "takeOwnership": true,
+      "maxHistory": 10
+    },
+    "diff": {
+      "comparePatches": [
+        {
+          "apiVersion": "v1",
+          "kind": "ConfigMap",
+          "name": "demo",
+          "jsonPointers": [
+            "/data"
+          ]
+        }
+      ]
+    },
+    "resources": [
+      {
+        "name": "Chart.yaml",
+        "content": "H4sIAAAAAAAA/0osyAxLLSrOzM+zUigz4spLzE21UkhJzc3nKoMJG+gZ6hlwAQIAAP//uhI0iikAAAA=",
+        "encoding": "base64+gz"
+      },
+      {
+        "name": "templates/configmap.yaml",
+        "content": "H4sIAAAAAAAA/zTKMQ7CMBAEwN6v2BdYonVLDQVF+pWyRBa5c+AcmpC/I6HQjoZLHfSK2rzgfUqP6mPBufm9ThcuydQ5srMkwGkq2Dbkm2YxlK80Yd/Tf5giOB1p4Lwq8mH44Lm2/uvfAAAA//8hdLeEdAAAAA==",
+        "encoding": "base64+gz"
+      },
+      {
+        "name": "values.yaml",
+        "content": "H4sIAAAAAAAA/8pNLS5OTE+1UshIzcnJ5ypKLcjJTE4stlIw5AIEAAD//3wxeiobAAAA",
+        "encoding": "base64+gz"
+      }
+    ],
+    "targets": [
+      {
+        "clusterName": "local",
+        "clusterSelector": {
+          "matchExpressions": [
+            {
+              "key": "provisioning.cattle.io/unmanaged-system-agent",
+              "operator": "DoesNotExist"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "status": {
+    "summary": {
+      "ready": 0,
+      "desiredReady": 0
+    },
+    "unavailable": 0,
+    "unavailablePartitions": 0,
+    "maxUnavailable": 0,
+    "maxUnavailablePartitions": 0,
+    "display": {},
+    "observedGeneration": 0
+  }
+}

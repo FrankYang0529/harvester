@@ -26,11 +26,9 @@ import (
 	kubeletconfigv1 "k8s.io/kubelet/config/v1beta1"
 	kubeletstatsv1 "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
 	kubevirtv1 "kubevirt.io/api/core/v1"
-	clusterv1 "sigs.k8s.io/cluster-api/api/v1beta1"
 
 	"github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester/pkg/controller/master/upgrade"
-	ctlclusterv1 "github.com/harvester/harvester/pkg/generated/controllers/cluster.x-k8s.io/v1beta1"
 	ctldiscoveryv1 "github.com/harvester/harvester/pkg/generated/controllers/discovery.k8s.io/v1"
 	ctlharvesterv1 "github.com/harvester/harvester/pkg/generated/controllers/harvesterhci.io/v1beta1"
 	ctlkubevirtv1 "github.com/harvester/harvester/pkg/generated/controllers/kubevirt.io/v1"
@@ -51,6 +49,8 @@ const (
 	skipWebhookAnnotation                     = "harvesterhci.io/skipWebhook"
 	skipSingleReplicaDetachedVol              = "harvesterhci.io/skipSingleReplicaDetachedVol"
 	rkeInternalIPAnnotation                   = "rke2.io/internal-ip"
+	etcdNodeNameAnnotation                    = "etcd.rke2.cattle.io/node-name"
+	etcdRemoveAnnotation                      = "etcd.rke2.cattle.io/remove"
 	managedChartNamespace                     = util.FleetLocalNamespaceName
 	defaultNewImageSize                uint64 = 13 * 1024 * 1024 * 1024 // 13GB, this value aggregates all tarball image sizes. It may change in the future.
 	defaultImageGCHighThresholdPercent        = 85.0                    // default value in kubelet config
@@ -62,8 +62,6 @@ func NewValidator(
 	addons ctlharvesterv1.AddonCache,
 	nodes v1.NodeCache,
 	lhVolumes ctllhv1.VolumeCache,
-	clusters ctlclusterv1.ClusterCache,
-	machines ctlclusterv1.MachineCache,
 	managedChartCache mgmtv3.ManagedChartCache,
 	versionCache ctlharvesterv1.VersionCache,
 	vmBackupCache ctlharvesterv1.VirtualMachineBackupCache,
@@ -80,8 +78,6 @@ func NewValidator(
 		addons:             addons,
 		nodes:              nodes,
 		lhVolumes:          lhVolumes,
-		clusters:           clusters,
-		machines:           machines,
 		managedChartCache:  managedChartCache,
 		versionCache:       versionCache,
 		vmBackupCache:      vmBackupCache,
@@ -102,8 +98,6 @@ type upgradeValidator struct {
 	addons             ctlharvesterv1.AddonCache
 	nodes              v1.NodeCache
 	lhVolumes          ctllhv1.VolumeCache
-	clusters           ctlclusterv1.ClusterCache
-	machines           ctlclusterv1.MachineCache
 	managedChartCache  mgmtv3.ManagedChartCache
 	versionCache       ctlharvesterv1.VersionCache
 	vmBackupCache      ctlharvesterv1.VirtualMachineBackupCache
@@ -264,15 +258,6 @@ func (v *upgradeValidator) checkResources(upgrade *v1beta1.Upgrade) error {
 		return werror.NewBadRequest("there are degraded volumes, please check all volumes are healthy")
 	}
 
-	cluster, err := v.clusters.Get(util.FleetLocalNamespaceName, util.LocalClusterName)
-	if err != nil {
-		return werror.NewInternalError(fmt.Sprintf("can't find %s/%s cluster, err: %+v", util.FleetLocalNamespaceName, util.LocalClusterName, err))
-	}
-
-	if cluster.Status.Phase != string(clusterv1.ClusterPhaseProvisioned) {
-		return werror.NewBadRequest(fmt.Sprintf("cluster %s/%s status is %s, please wait for it to be provisioned", util.FleetLocalNamespaceName, util.LocalClusterName, cluster.Status.Phase))
-	}
-
 	if err := v.checkVMBackups(); err != nil {
 		return err
 	}
@@ -293,11 +278,7 @@ func (v *upgradeValidator) checkResources(upgrade *v1beta1.Upgrade) error {
 		return err
 	}
 
-	if err := v.checkMachines(); err != nil {
-		return err
-	}
-
-	if err := v.checkNodeMachineMatching(); err != nil {
+	if err := v.checkNodeMembership(); err != nil {
 		return err
 	}
 
@@ -524,80 +505,40 @@ func (v *upgradeValidator) checkDiskSpace(node *corev1.Node) error {
 	return nil
 }
 
-func (v *upgradeValidator) checkMachines() error {
-	machines, err := v.machines.List(util.FleetLocalNamespaceName, labels.Everything())
-	if err != nil {
-		return werror.NewInternalError(fmt.Sprintf("can't list machines, err: %+v", err))
-	}
-
-	for _, machine := range machines {
-		if machine.Status.GetTypedPhase() != clusterv1.MachinePhaseRunning {
-			return werror.NewInternalError(fmt.Sprintf("machine %s/%s is not running", machine.Namespace, machine.Name))
-		}
-	}
-
-	return nil
-}
-
-func (v *upgradeValidator) checkNodeMachineMatching() error {
+func (v *upgradeValidator) checkNodeMembership() error {
 	nodes, err := v.nodes.List(labels.Everything())
 	if err != nil {
 		return werror.NewInternalErrorFromErr(fmt.Errorf("can't list nodes, err: %w", err))
 	}
 
-	machines, err := v.machines.List(util.FleetLocalNamespaceName, labels.Everything())
-	if err != nil {
-		return werror.NewInternalErrorFromErr(fmt.Errorf("can't list machines, err: %w", err))
-	}
-
-	return isNodeMachineMatching(nodes, machines)
+	return isNodeMembershipSettled(nodes)
 }
 
-func isNodeMachineMatching(nodes []*corev1.Node, machines []*clusterv1.Machine) error {
+// isNodeMembershipSettled checks that no node is joining or leaving etcd: every etcd node is a
+// member, which RKE2 marks with the node-name annotation, no member removal is pending, no node
+// is being promoted, and every kubelet runs the same version.
+func isNodeMembershipSettled(nodes []*corev1.Node) error {
 	if len(nodes) == 0 {
 		return werror.NewInternalError("no node was listed, this shall not happen")
 	}
 
-	if len(nodes) != len(machines) {
-		return werror.NewInternalError(fmt.Sprintf("nodes(%v) and machines(%v) do not match, check the cluster provision", len(nodes), len(machines)))
-	}
-
-	// machine refers to node via .Status.NodeRef
-	machineMap := make(map[string]string, len(nodes))
-	for _, m := range machines {
-		if m.Status.NodeRef == nil {
-			return werror.NewInternalError(fmt.Sprintf("machine %v has empty NodeRef, check the cluster provision", m.Name))
-		}
-		machineMap[m.Name] = m.Status.NodeRef.Name
-	}
-
+	kubeletVersion := nodes[0].Status.NodeInfo.KubeletVersion
 	for _, node := range nodes {
-		if node.Labels == nil {
-			return werror.NewInternalError(fmt.Sprintf("node %v has no labels", node.Name))
+		if _, ok := node.Annotations[etcdRemoveAnnotation]; ok {
+			return werror.NewBadRequest(fmt.Sprintf("node %s has a pending etcd member removal, please wait for it to finish", node.Name))
 		}
 
-		// each node should have this
-		if node.Labels[util.HarvesterManagedNodeLabelKey] != "true" {
-			return werror.NewInternalError(fmt.Sprintf("node %v has no expected label %v", node.Name, util.HarvesterManagedNodeLabelKey))
+		if node.Labels[util.KubeEtcdNodeLabelKey] == "true" && node.Annotations[etcdNodeNameAnnotation] == "" {
+			return werror.NewBadRequest(fmt.Sprintf("node %s has no %s annotation, it is not an etcd member yet", node.Name, etcdNodeNameAnnotation))
 		}
 
-		if node.Annotations == nil {
-			return werror.NewInternalError(fmt.Sprintf("node %v has no nnnotations", node.Name))
+		if util.IsPromoteStatusIn(node, util.PromoteStatusRunning) {
+			return werror.NewBadRequest(fmt.Sprintf("node %s is being promoted, please wait for it to finish", node.Name))
 		}
 
-		// each node should have this when it is correctly provisioned
-		mc := node.Annotations[clusterv1.MachineAnnotation]
-		if mc == "" {
-			return werror.NewInternalError(fmt.Sprintf("node %v has no expected annotation %v, check the cluster provision", node.Name, clusterv1.MachineAnnotation))
-		}
-
-		nRef, ok := machineMap[mc]
-		if !ok {
-			return werror.NewInternalError(fmt.Sprintf("node %v refers to machine %v, but the machine does not exist", node.Name, mc))
-		}
-
-		if node.Name != nRef {
-			return werror.NewInternalError(fmt.Sprintf("node %v refers to machine %v, but the machine refers to another node %v", node.Name, mc, nRef))
+		if node.Status.NodeInfo.KubeletVersion != kubeletVersion {
+			return werror.NewBadRequest(fmt.Sprintf("node %s runs kubelet %s but node %s runs %s, please wait for the nodes to run the same version",
+				node.Name, node.Status.NodeInfo.KubeletVersion, nodes[0].Name, kubeletVersion))
 		}
 	}
 
@@ -812,16 +753,7 @@ func (v *upgradeValidator) Delete(_ *types.Request, oldObj runtime.Object) error
 		}
 	}
 
-	cluster, err := v.clusters.Get(util.FleetLocalNamespaceName, util.LocalClusterName)
-	if err != nil {
-		return werror.NewInternalError(fmt.Sprintf("can't find %s/%s cluster, err: %+v", util.FleetLocalNamespaceName, util.LocalClusterName, err))
-	}
-
-	if cluster.Status.Phase == string(clusterv1.ClusterPhaseProvisioning) {
-		return werror.NewBadRequest(fmt.Sprintf("cluster %s/%s status is provisioning, please wait for it to be provisioned", util.FleetLocalNamespaceName, util.LocalClusterName))
-	}
-
-	// If fleet-local/local cluster.provisioning.cattle.io is upgrading, deny removing upgrade CR request.
+	// If the nodes are upgrading, deny removing the upgrade CR.
 	// If upgrade is removed, the cluster may have different RKE2 version nodes. It will make next upgrade fail.
 	if v1beta1.NodesUpgraded.IsUnknown(oldUpgrade) {
 		return werror.NewBadRequest("node upgrade is in progressing, please wait for it to be provisioned")

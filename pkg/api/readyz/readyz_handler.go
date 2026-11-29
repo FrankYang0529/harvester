@@ -1,15 +1,14 @@
 package readyz
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/harvester/go-common/common"
 	harvesterServer "github.com/harvester/harvester/pkg/server/http"
 	"github.com/harvester/harvester/pkg/util"
 	longhornTypes "github.com/longhorn/longhorn-manager/types"
-	rkev1 "github.com/rancher/rancher/pkg/apis/rke.cattle.io/v1"
 	ctlcorev1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/core/v1"
-	"github.com/rancher/wrangler/v3/pkg/generic"
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -17,14 +16,14 @@ import (
 )
 
 type ReadyzHandler struct {
-	podCache ctlcorev1.PodCache
-	rkeCache generic.CacheInterface[*rkev1.RKEControlPlane]
+	podCache  ctlcorev1.PodCache
+	nodeCache ctlcorev1.NodeCache
 }
 
-func NewReadyzHandler(podCache ctlcorev1.PodCache, rkeCache generic.CacheInterface[*rkev1.RKEControlPlane]) *ReadyzHandler {
+func NewReadyzHandler(podCache ctlcorev1.PodCache, nodeCache ctlcorev1.NodeCache) *ReadyzHandler {
 	return &ReadyzHandler{
-		podCache: podCache,
-		rkeCache: rkeCache,
+		podCache:  podCache,
+		nodeCache: nodeCache,
 	}
 }
 
@@ -50,7 +49,7 @@ func (h *ReadyzHandler) Do(ctx *harvesterServer.Ctx) (harvesterServer.ResponseBo
 }
 
 func (h *ReadyzHandler) clusterReady() (bool, string) {
-	if ready, msg := h.rkeReady(); !ready {
+	if ready, msg := h.controlPlaneReady(); !ready {
 		return false, msg
 	}
 
@@ -65,21 +64,33 @@ func (h *ReadyzHandler) clusterReady() (bool, string) {
 	return true, ""
 }
 
-func (h *ReadyzHandler) rkeReady() (bool, string) {
-	rkeControlPlane, err := h.rkeCache.Get(
-		util.FleetLocalNamespaceName,
-		util.LocalClusterName)
+// controlPlaneReady requires every control-plane and etcd node to be Ready, and no
+// node promotion to be running or failed.
+func (h *ReadyzHandler) controlPlaneReady() (bool, string) {
+	nodes, err := h.nodeCache.List(labels.Everything())
 	if err != nil {
-		logrus.Debugf("rkeControlPlane not found: %s", err.Error())
-		return false, "rkeControlPlane not found"
+		logrus.Debugf("failed to list nodes: %s", err.Error())
+		return false, "failed to list nodes"
 	}
 
-	for _, cond := range rkeControlPlane.Status.Conditions {
-		if cond.Type == "Ready" && cond.Status == corev1.ConditionTrue {
-			return true, ""
+	controlPlaneNodes := 0
+	for _, node := range nodes {
+		if util.IsPromoteStatusIn(node, util.PromoteStatusRunning, util.PromoteStatusFailed) {
+			return false, fmt.Sprintf("node %s promotion is %s", node.Name, node.Annotations[util.HarvesterPromoteStatusAnnotationKey])
+		}
+		if node.Labels[util.KubeControlPlaneNodeLabelKey] != "true" && node.Labels[util.KubeEtcdNodeLabelKey] != "true" {
+			continue
+		}
+		controlPlaneNodes++
+		if ready := util.FindNodeStatusCondition(node.Status.Conditions, corev1.NodeReady); ready == nil || ready.Status != corev1.ConditionTrue {
+			return false, fmt.Sprintf("control-plane node %s is not ready", node.Name)
 		}
 	}
-	return false, "rkeControlPlane is not ready"
+
+	if controlPlaneNodes == 0 {
+		return false, "no control-plane node found"
+	}
+	return true, ""
 }
 
 func (h *ReadyzHandler) longhornReady() (bool, string) {

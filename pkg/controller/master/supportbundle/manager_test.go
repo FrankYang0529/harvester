@@ -565,7 +565,8 @@ func TestGetCollectNamespaces(t *testing.T) {
 		"local",
 		"longhorn-system",
 		"cattle-logging-system",
-		"cattle-provisioning-capi-system",
+		"cattle-capi-system",
+		"cattle-turtles-system",
 	}
 
 	for _, tt := range tests {
@@ -827,7 +828,8 @@ func TestGetCollectNamespacesDuplication(t *testing.T) {
 		"local",
 		"longhorn-system",
 		"cattle-logging-system",
-		"cattle-provisioning-capi-system",
+		"cattle-capi-system",
+		"cattle-turtles-system",
 	}
 
 	for _, tt := range tests {

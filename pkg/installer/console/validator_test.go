@@ -1,6 +1,7 @@
 package console
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -274,6 +275,29 @@ func TestCheckToken(t *testing.T) {
 			} else {
 				assert.Nil(t, err)
 			}
+		})
+	}
+}
+
+func TestHasCAHash(t *testing.T) {
+	const caHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	testCases := []struct {
+		name  string
+		token string
+		want  bool
+	}{
+		{name: "full token", token: "K10" + caHash + "::server:secret", want: true},
+		{name: "full token with an upper case hash", token: "K10" + strings.ToUpper(caHash) + "::server:secret", want: true},
+		{name: "bare token", token: "secret", want: false},
+		{name: "bare token that starts with K10", token: "K10secret", want: false},
+		{name: "short hash", token: "K10" + caHash[:63] + "::server:secret", want: false},
+		{name: "long hash", token: "K10" + caHash + "0::server:secret", want: false},
+		{name: "hash that is not hex", token: "K10" + strings.Repeat("g", 64) + "::server:secret", want: false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, hasCAHash(tc.token))
+			assert.NoError(t, checkToken(tc.token), "the token field accepts both forms")
 		})
 	}
 }

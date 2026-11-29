@@ -1,7 +1,6 @@
 package upgrade
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -11,7 +10,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	kubevirtv1 "kubevirt.io/api/core/v1"
-	clusterv1 "sigs.k8s.io/cluster-api/api/v1beta1"
 
 	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	fake "github.com/harvester/harvester/pkg/generated/clientset/versioned/fake"
@@ -19,410 +17,100 @@ import (
 	"github.com/harvester/harvester/pkg/util"
 	"github.com/harvester/harvester/pkg/util/drainhelper"
 	"github.com/harvester/harvester/pkg/util/fakeclients"
+	werror "github.com/harvester/harvester/pkg/webhook/error"
 )
 
 const (
-	node1    = "node1"
-	node2    = "node2"
-	machine1 = "machine1"
-	machine2 = "machine2"
+	node1 = "node1"
+	node2 = "node2"
 )
 
-func Test_isNodeMachineMatching(t *testing.T) {
+func Test_isNodeMembershipSettled(t *testing.T) {
+	const kubeletVersion = "v1.36.6+rke2r1"
+	newNode := func(name string, labels, annotations map[string]string) *corev1.Node {
+		return &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels, Annotations: annotations},
+			Status:     corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{KubeletVersion: kubeletVersion}},
+		}
+	}
+	etcdLabels := map[string]string{"node-role.kubernetes.io/etcd": "true", "node-role.kubernetes.io/control-plane": "true"}
+	witnessLabels := map[string]string{"node-role.kubernetes.io/etcd": "true"}
+	member := func(name string) map[string]string {
+		return map[string]string{"etcd.rke2.cattle.io/node-name": name + "-1a2b3c4d"}
+	}
+	settled := func() []*corev1.Node {
+		return []*corev1.Node{
+			newNode("cp-1", etcdLabels, member("cp-1")),
+			newNode("witness-1", witnessLabels, map[string]string{
+				"etcd.rke2.cattle.io/node-name":  "witness-1-5e6f7a8b",
+				"harvesterhci.io/promote-status": "complete",
+			}),
+			newNode("worker-1", nil, nil),
+		}
+	}
+
 	tests := []struct {
-		name        string
-		nodes       []*corev1.Node
-		machines    []*clusterv1.Machine
-		expectError bool
-		errorKey    string
+		name       string
+		nodes      func() []*corev1.Node
+		badRequest string
 	}{
 		{
-			name:        "no node was listed",
-			nodes:       []*corev1.Node{},
-			expectError: true,
-			errorKey:    "no node was listed",
+			name:  "members, a promoted witness and a worker on one kubelet version",
+			nodes: settled,
 		},
 		{
-			name: "count mismatch 1 node 0 machine",
-			nodes: []*corev1.Node{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: node1,
-					},
-				},
+			name: "etcd node that has not joined etcd",
+			nodes: func() []*corev1.Node {
+				return append(settled(), newNode("cp-2", etcdLabels, nil))
 			},
-			expectError: true,
-			errorKey:    "do not match",
+			badRequest: "node cp-2 has no etcd.rke2.cattle.io/node-name annotation",
 		},
 		{
-			name: "count mismatch 1 node 2 machines",
-			nodes: []*corev1.Node{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: node1,
-					},
-				},
+			name: "pending etcd member removal",
+			nodes: func() []*corev1.Node {
+				nodes := settled()
+				nodes[0].Annotations["etcd.rke2.cattle.io/remove"] = "true"
+				return nodes
 			},
-			machines: []*clusterv1.Machine{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: machine1,
-					},
-				},
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: machine2,
-					},
-				},
-			},
-			expectError: true,
-			errorKey:    "do not match",
+			badRequest: "node cp-1 has a pending etcd member removal",
 		},
 		{
-			name: "machine has empty NodeRef",
-			nodes: []*corev1.Node{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: node1,
-					},
-				},
+			name: "promotion in progress",
+			nodes: func() []*corev1.Node {
+				return append(settled(), newNode("worker-2", nil, map[string]string{"harvesterhci.io/promote-status": "running"}))
 			},
-			machines: []*clusterv1.Machine{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: machine1,
-					},
-				},
-			},
-			expectError: true,
-			errorKey:    "empty NodeRef",
+			badRequest: "node worker-2 is being promoted",
 		},
 		{
-			name: "node has no labels",
-			nodes: []*corev1.Node{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: node1,
-					},
-				},
+			name: "kubelet versions differ",
+			nodes: func() []*corev1.Node {
+				nodes := settled()
+				nodes[2].Status.NodeInfo.KubeletVersion = "v1.35.4+rke2r1"
+				return nodes
 			},
-			machines: []*clusterv1.Machine{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: machine1,
-					},
-					Status: clusterv1.MachineStatus{
-						NodeRef: &corev1.ObjectReference{
-							Name: node1,
-						},
-					},
-				},
-			},
-			expectError: true,
-			errorKey:    "no labels",
-		},
-		{
-			name: "node has empty label",
-			nodes: []*corev1.Node{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:   node1,
-						Labels: map[string]string{},
-					},
-				},
-			},
-			machines: []*clusterv1.Machine{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: machine1,
-					},
-					Status: clusterv1.MachineStatus{
-						NodeRef: &corev1.ObjectReference{
-							Name: node1,
-						},
-					},
-				},
-			},
-			expectError: true,
-			errorKey:    "no expected label",
-		},
-		{
-			name: "node has no expected label (false value)",
-			nodes: []*corev1.Node{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: node1,
-						Labels: map[string]string{
-							util.HarvesterManagedNodeLabelKey: "false",
-						},
-					},
-				},
-			},
-			machines: []*clusterv1.Machine{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: machine1,
-					},
-					Status: clusterv1.MachineStatus{
-						NodeRef: &corev1.ObjectReference{
-							Name: node1,
-						},
-					},
-				},
-			},
-			expectError: true,
-			errorKey:    "no expected label",
-		},
-		{
-			name: "node has no nnnotations",
-			nodes: []*corev1.Node{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: node1,
-						Labels: map[string]string{
-							util.HarvesterManagedNodeLabelKey: "true",
-						},
-					},
-				},
-			},
-			machines: []*clusterv1.Machine{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: machine1,
-					},
-					Status: clusterv1.MachineStatus{
-						NodeRef: &corev1.ObjectReference{
-							Name: node1,
-						},
-					},
-				},
-			},
-			expectError: true,
-			errorKey:    "no nnnotations",
-		},
-		{
-			name: "node has empty nnnotations",
-			nodes: []*corev1.Node{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: node1,
-						Labels: map[string]string{
-							util.HarvesterManagedNodeLabelKey: "true",
-						},
-						Annotations: map[string]string{},
-					},
-				},
-			},
-			machines: []*clusterv1.Machine{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: machine1,
-					},
-					Status: clusterv1.MachineStatus{
-						NodeRef: &corev1.ObjectReference{
-							Name: node1,
-						},
-					},
-				},
-			},
-			expectError: true,
-			errorKey:    "no expected annotation",
-		},
-		{
-			name: "node refers to none-existing machine",
-			nodes: []*corev1.Node{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: node1,
-						Labels: map[string]string{
-							util.HarvesterManagedNodeLabelKey: "true",
-						},
-						Annotations: map[string]string{
-							clusterv1.MachineAnnotation: machine2,
-						},
-					},
-				},
-			},
-			machines: []*clusterv1.Machine{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: machine1,
-					},
-					Status: clusterv1.MachineStatus{
-						NodeRef: &corev1.ObjectReference{
-							Name: node1,
-						},
-					},
-				},
-			},
-			expectError: true,
-			errorKey:    "machine does not exist",
-		},
-		{
-			name: "node refers to machine, but machine refers to other node",
-			nodes: []*corev1.Node{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: node1,
-						Labels: map[string]string{
-							util.HarvesterManagedNodeLabelKey: "true",
-						},
-						Annotations: map[string]string{
-							clusterv1.MachineAnnotation: machine1,
-						},
-					},
-				},
-			},
-			machines: []*clusterv1.Machine{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: machine1,
-					},
-					Status: clusterv1.MachineStatus{
-						NodeRef: &corev1.ObjectReference{
-							Name: node2,
-						},
-					},
-				},
-			},
-			expectError: true,
-			errorKey:    "machine refers to another node",
-		},
-		{
-			name: "two machines refer to same node",
-			nodes: []*corev1.Node{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: node1,
-						Labels: map[string]string{
-							util.HarvesterManagedNodeLabelKey: "true",
-						},
-						Annotations: map[string]string{
-							clusterv1.MachineAnnotation: machine1,
-						},
-					},
-				},
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: node2,
-						Labels: map[string]string{
-							util.HarvesterManagedNodeLabelKey: "true",
-						},
-						Annotations: map[string]string{
-							clusterv1.MachineAnnotation: machine2,
-						},
-					},
-				},
-			},
-			machines: []*clusterv1.Machine{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: machine1,
-					},
-					Status: clusterv1.MachineStatus{
-						NodeRef: &corev1.ObjectReference{
-							Name: node1,
-						},
-					},
-				},
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: machine2,
-					},
-					Status: clusterv1.MachineStatus{
-						NodeRef: &corev1.ObjectReference{
-							Name: node1,
-						},
-					},
-				},
-			},
-			expectError: true,
-			errorKey:    "machine refers to another node",
-		},
-		{
-			name: "good match",
-			nodes: []*corev1.Node{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: node1,
-						Labels: map[string]string{
-							util.HarvesterManagedNodeLabelKey: "true",
-						},
-						Annotations: map[string]string{
-							clusterv1.MachineAnnotation: machine1,
-						},
-					},
-				},
-			},
-			machines: []*clusterv1.Machine{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: machine1,
-					},
-					Status: clusterv1.MachineStatus{
-						NodeRef: &corev1.ObjectReference{
-							Name: node1,
-						},
-					},
-				},
-			},
-			expectError: false,
-			errorKey:    "",
-		},
-		{
-			name: "dangling machine",
-			nodes: []*corev1.Node{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: node1,
-						Labels: map[string]string{
-							util.HarvesterManagedNodeLabelKey: "true",
-						},
-						Annotations: map[string]string{
-							clusterv1.MachineAnnotation: machine1,
-						},
-					},
-				},
-			},
-			machines: []*clusterv1.Machine{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: machine1,
-					},
-					Status: clusterv1.MachineStatus{
-						NodeRef: &corev1.ObjectReference{
-							Name: node1,
-						},
-					},
-				},
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: machine2,
-					},
-					Status: clusterv1.MachineStatus{
-						NodeRef: &corev1.ObjectReference{
-							Name: node2,
-						},
-					},
-				},
-			},
-
-			expectError: true,
-			errorKey:    "do not match",
+			badRequest: "node worker-1 runs kubelet v1.35.4+rke2r1 but node cp-1 runs v1.36.6+rke2r1",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := isNodeMachineMatching(tc.nodes, tc.machines)
-			if tc.expectError {
-				assert.NotNil(t, err, tc.name)
-				assert.True(t, strings.Contains(err.Error(), tc.errorKey), tc.name)
-			} else {
-				assert.Nil(t, err, tc.name)
+			err := isNodeMembershipSettled(tc.nodes())
+			if tc.badRequest == "" {
+				assert.NoError(t, err)
+				return
 			}
+			var admitErr werror.AdmitError
+			require.ErrorAs(t, err, &admitErr)
+			assert.Equal(t, metav1.StatusReasonBadRequest, admitErr.AsResult().Reason)
+			assert.Contains(t, err.Error(), tc.badRequest)
 		})
 	}
+
+	t.Run("no node listed", func(t *testing.T) {
+		var admitErr werror.AdmitError
+		require.ErrorAs(t, isNodeMembershipSettled(nil), &admitErr)
+		assert.Equal(t, metav1.StatusReasonInternalError, admitErr.AsResult().Reason)
+	})
 }
 
 func TestUpgradeValidator_validatePauseMapAnnotation(t *testing.T) {
@@ -639,7 +327,7 @@ func Test_validateAddons(t *testing.T) {
 		clientset := fake.NewSimpleClientset()
 		fakeAddonCache := fakeclients.AddonCache(clientset.HarvesterhciV1beta1().Addons)
 
-		validator := NewValidator(nil, fakeAddonCache, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil).(*upgradeValidator)
+		validator := NewValidator(nil, fakeAddonCache, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil).(*upgradeValidator)
 		addon := getTestAddon(tc.enabled)
 		if tc.addonState != "" {
 			setAddonState(addon, tc.addonState)

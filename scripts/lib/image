@@ -35,7 +35,8 @@ validate_registry()
 # registry addresses are intentionally never stored in this repository.
 #
 #   harvester    — Harvester component images referenced by Harvester charts
-#   rancher      — Rancher, RKE2, rancherd bootstrap images, system-default-registry
+#   rancher      — fleet, system-upgrade-controller, RKE2, rancherd bootstrap images,
+#                  system-default-registry
 #   monitoring   — rancher-monitoring/rancher-logging images; falls back to the
 #                  rancher registry when MONITORING_PRIME_REGISTRY is unset
 resolve_registry()

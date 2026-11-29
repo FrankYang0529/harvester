@@ -1,0 +1,7 @@
+# Harvester-owned HelmCharts that RKE2's helm-controller deploys on a Rancher-free cluster.
+# invariants.sh requires each to exist with spec.failurePolicy=retry and spec.forceConflicts=true.
+# One namespace/name per line; '#' comments and blank lines are ignored.
+kube-system/fleet-crd
+kube-system/fleet
+kube-system/harvester-managedchart-controller
+kube-system/mcc-local-managed-system-upgrade-controller

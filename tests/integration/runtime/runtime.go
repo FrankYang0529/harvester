@@ -57,7 +57,6 @@ func SetConfig() (config.Options, error) {
 	options.HTTPListenPort = ports[0]
 	options.HTTPSListenPort = ports[1]
 	options.Namespace = testHarvesterNamespace
-	options.RancherEmbedded = false
 	options.SQLCache = env.IsSQLCacheEnabled()
 
 	// inject the preset envs, this is used for testing setting.
